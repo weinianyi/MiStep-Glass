@@ -201,20 +201,6 @@ final class WorkspaceSettingsPage extends FrameLayout {
         });
         lockRow.setOnClickListener(v -> keepOnLock.toggle());
         interaction.addView(lockRow);
-        divider(interaction);
-        LinearLayout sideRow = row();
-        TextView sideLabel = text("无限小窗", 17, primary);
-        sideLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        sideRow.addView(sideLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        Switch scrollSideTasks = settingsSwitch("无限小窗", options.scrollSideTasks);
-        sideRow.addView(scrollSideTasks, new LinearLayout.LayoutParams(-2, -2));
-        scrollSideTasks.setOnCheckedChangeListener((button, checked) -> {
-            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
-            if (current.scrollSideTasks == checked) return;
-            if (!persist(current.withScrollSideTasks(checked))) button.setChecked(!checked);
-        });
-        sideRow.setOnClickListener(v -> scrollSideTasks.toggle());
-        interaction.addView(sideRow);
         add(interaction, 0, 12);
         section("诊断");
         LinearLayout diagnostics = card();

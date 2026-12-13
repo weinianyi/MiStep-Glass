@@ -37,7 +37,9 @@ final class WorkspaceOptions {
         this.entryGesture = entryGesture == BOTTOM_CENTER_OUTWARD
                 ? BOTTOM_CENTER_OUTWARD : STATUS_BAR_INWARD;
         this.keepOnLock = keepOnLock;
-        this.scrollSideTasks = scrollSideTasks;
+        // v1.0.38: infinite side windows removed; fixed side cells only.
+        // Ignore any stored value so upgraded installs land in fixed mode.
+        this.scrollSideTasks = false;
     }
 
     boolean visible(int button) {

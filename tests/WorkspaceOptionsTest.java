@@ -24,6 +24,11 @@ public final class WorkspaceOptionsTest {
             check(!WorkspaceOptions.label(id).isEmpty(), "setting has no label");
         }
         check(new WorkspaceOptions(1 << 28, 99).hiddenButtons == 0, "unknown bit leaked into options");
+        // v1.0.38: infinite side windows removed; stored true must not re-enable.
+        check(!new WorkspaceOptions(0, 0, 0, false, true).scrollSideTasks,
+                "infinite side windows must stay removed");
+        check(!defaults.withScrollSideTasks(true).scrollSideTasks,
+                "withScrollSideTasks must not re-enable infinite side windows");
         check(new WorkspaceOptions(0, -1).swapMode == WorkspaceOptions.GROW_IN_PLACE, "invalid mode changed existing behavior");
         for (boolean right : new boolean[]{false, true}) for (int mode : new int[]{0, 1}) {
             WorkspaceOptions options = defaults.withVisible(WorkspaceOptions.WIFI, false).withSwapMode(mode);

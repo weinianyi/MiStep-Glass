@@ -60,5 +60,5 @@ $BT/apksigner verify --verbose --print-certs dist/MiStep-1.0.38.apk
 $BT/zipalign -c -P 16 4 dist/MiStep-1.0.38.apk && echo "zipalign -P16 OK"
 $BT/aapt dump badging dist/MiStep-1.0.38.apk | head -3
 unzip -lv dist/MiStep-1.0.38.apk | grep -E 'classes.dex|libmistep|resources.arsc'
-cp dist/MiStep-1.0.38.apk ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk
-md5sum ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk; ls -l ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk
+cp dist/MiStep-1.0.38.apk ~/workspace/your_files/MiStep-1.0.38-认可去无限.apk
+md5sum ~/workspace/your_files/MiStep-1.0.38-认可去无限.apk; ls -l ~/workspace/your_files/MiStep-1.0.38-认可去无限.apk
