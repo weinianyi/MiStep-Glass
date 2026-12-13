@@ -36,7 +36,7 @@ final class SystemSettingsEntry {
                         Object entry = XposedHelpers.newInstance(header);
                         XposedHelpers.setLongField(entry, "id", ID);
                         XposedHelpers.setObjectField(entry, "key", "mistep_settings");
-                        XposedHelpers.setObjectField(entry, "title", "Mi Step");
+                        XposedHelpers.setObjectField(entry, "title", "MiStep-Glass");
                         XposedHelpers.setObjectField(entry, "summary", "按钮显示、主副交换与运行日志");
                         XposedHelpers.setObjectField(entry, "intent", intent());
                         int icon = activity.getResources().getIdentifier(
@@ -69,7 +69,7 @@ final class SystemSettingsEntry {
                     try {
                         activity.startActivity(intent());
                     } catch (RuntimeException error) {
-                        Toast.makeText(activity, "无法打开 Mi Step 设置，请确认模块已安装", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(activity, "无法打开 MiStep-Glass 设置，请确认模块已安装", Toast.LENGTH_SHORT).show();
                         XposedBridge.log("[Mi Step] Settings entry launch failed: " + error);
                     }
                     param.setResult(null);
