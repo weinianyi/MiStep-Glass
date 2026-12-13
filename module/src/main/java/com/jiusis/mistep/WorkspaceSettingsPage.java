@@ -150,8 +150,8 @@ final class WorkspaceSettingsPage extends FrameLayout {
         addView(scroll, new FrameLayout.LayoutParams(-1, -1));
         String title = next == CONTROL ? "控制中心按钮" : next == HEADER ? "底栏按钮"
                 : next == SWAP ? "主副交换逻辑" : next == LOGS ? "运行日志"
-                : next == GESTURE ? "唤出手势" : next == ABOUT ? "关于 MiStep"
-                : next == DONATE ? "支持 MiStep" : next == DONOR_THANKS ? "捐赠致谢" : "Mi Step";
+                : next == GESTURE ? "唤出手势" : next == ABOUT ? "关于 MiStep-Glass"
+                : next == DONATE ? "支持 MiStep" : next == DONOR_THANKS ? "捐赠致谢" : "MiStep-Glass";
         activity.setPageTitle(title);
         if (next == HOME) home();
         else if (next == LOGS) logs();
@@ -189,10 +189,10 @@ final class WorkspaceSettingsPage extends FrameLayout {
                 () -> show(GESTURE, true));
         divider(interaction);
         LinearLayout lockRow = row();
-        TextView lockLabel = text("锁屏时保留 MiStep", 17, primary);
+        TextView lockLabel = text("锁屏时保留 MiStep-Glass", 17, primary);
         lockLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         lockRow.addView(lockLabel, new LinearLayout.LayoutParams(0, -2, 1));
-        Switch keepOnLock = settingsSwitch("锁屏时保留 MiStep", options.keepOnLock);
+        Switch keepOnLock = settingsSwitch("锁屏时保留 MiStep-Glass", options.keepOnLock);
         lockRow.addView(keepOnLock, new LinearLayout.LayoutParams(-2, -2));
         keepOnLock.setOnCheckedChangeListener((button, checked) -> {
             WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
@@ -207,7 +207,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         menu(diagnostics, "运行日志", "诊断信息与问题反馈", () -> show(LOGS, true));
         add(diagnostics, 0, 0);
         LinearLayout about = card();
-        menu(about, "关于 MiStep", "维护者与原作者", () -> show(ABOUT, true));
+        menu(about, "关于 MiStep-Glass", "维护者与原作者", () -> show(ABOUT, true));
         add(about, 12, 0);
     }
 
@@ -219,7 +219,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         iconSize.gravity = Gravity.CENTER_HORIZONTAL;
         iconSize.topMargin = dp(16); iconSize.bottomMargin = dp(14);
         content.addView(icon, iconSize);
-        TextView name = text("MiStep", 28, primary);
+        TextView name = text("MiStep-Glass", 28, primary);
         name.setTypeface(Typeface.create("sans-serif-medium", 0));
         name.setGravity(Gravity.CENTER);
         name.setAccessibilityHeading(true);
