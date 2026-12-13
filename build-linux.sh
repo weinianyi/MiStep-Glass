@@ -38,7 +38,7 @@ $BT/aapt2 compile --dir $SRC/res -o build-linux/resources.zip
 mkdir -p build-linux/assets/mistep/licenses
 cp LICENSE THIRD_PARTY_NOTICES.md build-linux/assets/mistep/licenses/
 cp libs/licenses/* build-linux/assets/mistep/licenses/ 2>/dev/null || true
-printf 'Mi Step 1.0.37 (maintained by weinianyi, based on JIUSIS/MiStep)\nPackage: com.jiusis.mistep\nSource: https://github.com/JIUSIS/MiStep\n' > build-linux/assets/mistep/licenses/SOURCE.txt
+printf 'Mi Step 1.0.38 (maintained by weinianyi, based on JIUSIS/MiStep)\nPackage: com.jiusis.mistep\nSource: https://github.com/JIUSIS/MiStep\n' > build-linux/assets/mistep/licenses/SOURCE.txt
 $BT/aapt2 link -o build-linux/base.apk -I $ANDROID --manifest $SRC/AndroidManifest.xml \
   -A $SRC/assets --min-sdk-version 34 --target-sdk-version 37 build-linux/resources.zip
 jar --create --file build-linux/classes.jar -C build-linux/classes .
@@ -55,10 +55,10 @@ $BT/zipalign -f -P 16 4 build-linux/packed.apk build-linux/aligned.apk
 $BT/apksigner sign --ks "$KS" --ks-key-alias "$ALIAS" \
   --ks-pass "pass:$MISTEP_KS_PASS" --key-pass "pass:$MISTEP_KS_PASS" \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
-  --out dist/MiStep-1.0.37.apk build-linux/aligned.apk
-$BT/apksigner verify --verbose --print-certs dist/MiStep-1.0.37.apk
-$BT/zipalign -c -P 16 4 dist/MiStep-1.0.37.apk && echo "zipalign -P16 OK"
-$BT/aapt dump badging dist/MiStep-1.0.37.apk | head -3
-unzip -lv dist/MiStep-1.0.37.apk | grep -E 'classes.dex|libmistep|resources.arsc'
-cp dist/MiStep-1.0.37.apk ~/workspace/your_files/MiStep-1.0.37-自适应作者.apk
-md5sum ~/workspace/your_files/MiStep-1.0.37-自适应作者.apk; ls -l ~/workspace/your_files/MiStep-1.0.37-自适应作者.apk
+  --out dist/MiStep-1.0.38.apk build-linux/aligned.apk
+$BT/apksigner verify --verbose --print-certs dist/MiStep-1.0.38.apk
+$BT/zipalign -c -P 16 4 dist/MiStep-1.0.38.apk && echo "zipalign -P16 OK"
+$BT/aapt dump badging dist/MiStep-1.0.38.apk | head -3
+unzip -lv dist/MiStep-1.0.38.apk | grep -E 'classes.dex|libmistep|resources.arsc'
+cp dist/MiStep-1.0.38.apk ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk
+md5sum ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk; ls -l ~/workspace/your_files/MiStep-1.0.38-认可收纳.apk

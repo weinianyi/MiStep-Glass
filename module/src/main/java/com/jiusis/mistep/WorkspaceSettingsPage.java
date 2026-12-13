@@ -252,8 +252,8 @@ final class WorkspaceSettingsPage extends FrameLayout {
         description.setPadding(dp(12), 0, dp(12), 0);
         description.setLineSpacing(dp(5), 1f);
         add(description, 0, 10);
-        TextView forkNote = text("本版是基于原项目 MiStep 的二次开发（非官方），由大石头维护；"
-                + "原作者 JIUSIS 未参与本版，本版不代表原作者的认可或背书。", 13, secondary);
+        TextView forkNote = text("本版是基于原项目 MiStep 的非官方二次开发，由大石头维护，"
+                + "已获得原作者 JIUSIS 的认可。", 13, secondary);
         forkNote.setGravity(Gravity.CENTER);
         forkNote.setPadding(dp(12), 0, dp(12), 0);
         forkNote.setLineSpacing(dp(5), 1f);
@@ -315,26 +315,30 @@ final class WorkspaceSettingsPage extends FrameLayout {
             originalHeader.setContentDescription(originalAuthorExpanded
                     ? "原作者 · 君九思 JIUSI，点按收起" : "原作者 · 君九思 JIUSI，点按展开");
         });
-        original.addView(originalHeader);
-        original.addView(originalBody);
-        add(original, 0, 12);
+        // Donation entries belong to the original author; keep them inside
+        // the collapsed original-author card, not as top-level items.
         boolean showDonation = !donationHidden();
-        LinearLayout support = card();
+        divider(originalBody);
         if (showDonation) {
-            LinearLayout entry = menu(support, "捐赠", "赛博乞讨", () -> show(DONATE, true));
+            LinearLayout entry = menu(originalBody, "捐赠", "赛博乞讨", () -> show(DONATE, true));
             entry.setOnLongClickListener(v -> {
                 showDonationDialog(false);
                 return true;
             });
-            divider(support);
+            divider(originalBody);
         }
-        menu(support, "捐赠致谢", "感谢支持 MiStep 的朋友", () -> show(DONOR_THANKS, true));
-        add(support, 0, 10);
+        menu(originalBody, "捐赠致谢", "感谢支持 MiStep 的朋友", () -> show(DONOR_THANKS, true));
         if (showDonation) {
             TextView hint = text("纯为爱发电 · 长按捐赠入口可关闭", 12, secondary);
             hint.setGravity(Gravity.CENTER);
-            add(hint, 0, 0);
+            LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(-1, -2);
+            hintLp.topMargin = dp(8);
+            hintLp.bottomMargin = dp(4);
+            originalBody.addView(hint, hintLp);
         }
+        original.addView(originalHeader);
+        original.addView(originalBody);
+        add(original, 0, 12);
     }
 
     private void donorThanks() {
