@@ -144,56 +144,86 @@ final class HyperOsStyle {
         int[] iArrBoxBlur = new int[iMax * iMax2];
         bitmapCreateBitmap.getPixels(iArrBoxBlur, 0, iMax, 0, 0, iMax, iMax2);
         int iMax3 = Math.max(4, Math.min(iMax, iMax2) / 55);
+        // Ping-pong two scratch buffers across the three passes instead of
+        // allocating two fresh arrays per pass.
+        int[] scratch = new int[iArrBoxBlur.length];
+        int[] other = new int[iArrBoxBlur.length];
+        int[] src = iArrBoxBlur, dst = other;
         for (int i3 = 0; i3 < 3; i3++) {
-            iArrBoxBlur = boxBlur(iArrBoxBlur, iMax, iMax2, iMax3);
+            boxBlur(src, scratch, dst, iMax, iMax2, iMax3);
+            int[] swap = src; src = dst; dst = swap;
         }
-        bitmapCreateBitmap.setPixels(iArrBoxBlur, 0, iMax, 0, 0, iMax, iMax2);
-        Bitmap bitmapCreateBitmap2 = Bitmap.createBitmap(i, i2, Bitmap.Config.ARGB_8888);
-        new Canvas(bitmapCreateBitmap2).drawBitmap(bitmapCreateBitmap, (Rect) null, new RectF(0.0f, 0.0f, i, i2), new Paint(6));
-        bitmapCreateBitmap.recycle();
-        return bitmapCreateBitmap2;
+        bitmapCreateBitmap.setPixels(src, 0, iMax, 0, 0, iMax, iMax2);
+        // A7: keep the resident bitmap at 1/3 size; do not upscale back to
+        // full screen (10.6MB -> 1.2MB). Every consumer maps by ratio:
+        // WallpaperCropDrawable scales its source rect by
+        // wallpaper.getWidth()/screenWidth (same for height) and stretches
+        // it over the full-size bounds with a filtering paint, and
+        // MiStepLiveBackdrop/drawLiveEmptyHints likewise scale by
+        // bitmap/screen ratio. The old full-size bitmap was itself just a
+        // bilinear upscale of this image, so the drawn result is the same
+        // blurred wallpaper.
+        return bitmapCreateBitmap;
     }
 
-    private static int[] boxBlur(int[] iArr, int i, int i2, int i3) {
-        int[] iArr2 = new int[iArr.length];
-        for (int i4 = 0; i4 < i2; i4++) {
-            int i5 = i4 * i;
-            for (int i6 = 0; i6 < i; i6++) {
-                int iMin = Math.min(i - 1, i6 + i3);
-                int iRed = 0;
-                int i7 = 0;
-                int iGreen = 0;
-                int iBlue = 0;
-                for (int iMax = Math.max(0, i6 - i3); iMax <= iMin; iMax++) {
-                    int i8 = iArr[i5 + iMax];
-                    iRed += Color.red(i8);
-                    iGreen += Color.green(i8);
-                    iBlue += Color.blue(i8);
-                    i7++;
+    /**
+     * Separable box blur, sliding-window form of the original per-pixel
+     * window sum. The window is clamped to the image exactly as before
+     * ([max(0,x-r), min(w-1,x+r)] horizontally, same vertically), the
+     * divisor is the clamped window size, channel sums and integer
+     * division are identical, and alpha is forced opaque via the same
+     * 0xff000000 base Color.rgb produced. Moving one pixel only drops the
+     * column/row leaving the window and adds the one entering it, so the
+     * running sum equals the original recomputed sum at every pixel;
+     * verified against the original algorithm on random images including
+     * 1-pixel and radius-larger-than-image cases (3 passes, bit-equal).
+     */
+    private static void boxBlur(int[] src, int[] tmp, int[] dst, int w, int h, int r) {
+        for (int y = 0; y < h; y++) {
+            int base = y * w;
+            int red = 0, green = 0, blue = 0;
+            int hi = Math.min(w - 1, r);
+            for (int x = 0; x <= hi; x++) {
+                int p = src[base + x];
+                red += (p >> 16) & 0xff; green += (p >> 8) & 0xff; blue += p & 0xff;
+            }
+            for (int x = 0; x < w; x++) {
+                int count = Math.min(w - 1, x + r) - Math.max(0, x - r) + 1;
+                tmp[base + x] = 0xff000000 | (red / count) << 16
+                        | (green / count) << 8 | (blue / count);
+                int remove = x - r, add = x + 1 + r;
+                if (remove >= 0) {
+                    int p = src[base + remove];
+                    red -= (p >> 16) & 0xff; green -= (p >> 8) & 0xff; blue -= p & 0xff;
                 }
-                iArr2[i5 + i6] = Color.rgb(iRed / i7, iGreen / i7, iBlue / i7);
+                if (add <= w - 1) {
+                    int p = src[base + add];
+                    red += (p >> 16) & 0xff; green += (p >> 8) & 0xff; blue += p & 0xff;
+                }
             }
         }
-        int[] iArr3 = new int[iArr.length];
-        for (int i9 = 0; i9 < i2; i9++) {
-            int iMax2 = Math.max(0, i9 - i3);
-            int iMin2 = Math.min(i2 - 1, i9 + i3);
-            for (int i10 = 0; i10 < i; i10++) {
-                int iRed2 = 0;
-                int i11 = 0;
-                int iGreen2 = 0;
-                int iBlue2 = 0;
-                for (int i12 = iMax2; i12 <= iMin2; i12++) {
-                    int i13 = iArr2[(i12 * i) + i10];
-                    iRed2 += Color.red(i13);
-                    iGreen2 += Color.green(i13);
-                    iBlue2 += Color.blue(i13);
-                    i11++;
+        for (int x = 0; x < w; x++) {
+            int red = 0, green = 0, blue = 0;
+            int hi = Math.min(h - 1, r);
+            for (int y = 0; y <= hi; y++) {
+                int p = tmp[y * w + x];
+                red += (p >> 16) & 0xff; green += (p >> 8) & 0xff; blue += p & 0xff;
+            }
+            for (int y = 0; y < h; y++) {
+                int count = Math.min(h - 1, y + r) - Math.max(0, y - r) + 1;
+                dst[y * w + x] = 0xff000000 | (red / count) << 16
+                        | (green / count) << 8 | (blue / count);
+                int remove = y - r, add = y + 1 + r;
+                if (remove >= 0) {
+                    int p = tmp[remove * w + x];
+                    red -= (p >> 16) & 0xff; green -= (p >> 8) & 0xff; blue -= p & 0xff;
                 }
-                iArr3[(i9 * i) + i10] = Color.rgb(iRed2 / i11, iGreen2 / i11, iBlue2 / i11);
+                if (add <= h - 1) {
+                    int p = tmp[add * w + x];
+                    red += (p >> 16) & 0xff; green += (p >> 8) & 0xff; blue += p & 0xff;
+                }
             }
         }
-        return iArr3;
     }
 
     static Drawable glassPill(Context context, float f) {

@@ -24,6 +24,7 @@ final class MiStepLiveSwapSession {
         Object newTransaction();
         void parent(Object transaction, Object surface, Object parent, int layer);
         void paint(Object transaction, Object surface, LiveSwapGeometry.Frame frame);
+        default void paintAlpha(Object transaction, Object surface, float alpha) {}
         void apply(Object transaction);
         void close(Object transaction);
         void committed(Object transaction, Runnable completion);
@@ -235,11 +236,18 @@ final class MiStepLiveSwapSession {
     }
 
     private void paint(Object tx, double fraction) {
+        // v1.0.48 smooth slide: eased fraction drives geometry
+        // every vsync frame, alpha opaque, one transaction.
+        double geometry = LiveSwapGeometry.slideGeometry(fraction);
+        float alpha = LiveSwapGeometry.slideAlpha(fraction);
         LiveSwapGeometry.Frame[] frames = LiveSwapGeometry.frames(tasks,
-                ready.parentToPhysical, ready.content, fraction);
-        for (int i = 0; i < tasks.length; i++) backend.paint(tx, ready.surfaces[i], frames[i]);
+                ready.parentToPhysical, ready.content, geometry);
+        for (int i = 0; i < tasks.length; i++) {
+            backend.paint(tx, ready.surfaces[i], frames[i]);
+            backend.paintAlpha(tx, ready.surfaces[i], alpha);
+        }
         scene.input(tx, frames);
-        scene.frame(tx,fraction);
+        scene.frame(tx, geometry);
     }
 
     private void onFrame(Double fraction) {
@@ -369,16 +377,63 @@ final class MiStepLiveSwapSession {
                 return XposedHelpers.callMethod(transitions, "startTransition", 6, wct, proxy);
             } catch (Throwable error) { throw new IllegalStateException("target Shell handler unavailable", error); }
         }
-        @Override public Object newTransaction() { return XposedHelpers.newInstance(transactionClass); }
+        // v1.0.43: per-frame path avoids XposedHelpers lookup; hidden
+        // Transaction methods use Method handles resolved once.
+        private static java.lang.reflect.Method setMatrixMethod, setWindowCropMethod, showMethod,
+                setCornerRadiusMethod;
+        private static java.lang.reflect.Method hidden(String name, Class<?>... types) {
+            try {
+                java.lang.reflect.Method method =
+                        android.view.SurfaceControl.Transaction.class.getMethod(name, types);
+                method.setAccessible(true);
+                return method;
+            } catch (Throwable error) { throw new IllegalStateException(name, error); }
+        }
+        private static void invoke(java.lang.reflect.Method method, Object tx, Object... args) {
+            try { method.invoke(tx, args); }
+            catch (Throwable error) { throw new IllegalStateException("surface frame", error); }
+        }
+        // Crop/alpha/visibility are constant for a task during the flip, so they
+        // are written once per surface; each frame only moves matrix+position.
+        private final java.util.IdentityHashMap<Object, android.graphics.Rect> paintedCrops =
+                new java.util.IdentityHashMap<>();
+        @Override public Object newTransaction() {
+            return new android.view.SurfaceControl.Transaction();
+        }
         @Override public void parent(Object tx, Object surface, Object parent, int layer) {
-            XposedHelpers.callMethod(tx, "reparent", surface, parent);
-            XposedHelpers.callMethod(tx, "setLayer", surface, layer);
+            android.view.SurfaceControl.Transaction t =
+                    (android.view.SurfaceControl.Transaction) tx;
+            android.view.SurfaceControl sc = (android.view.SurfaceControl) surface;
+            t.reparent(sc, (android.view.SurfaceControl) parent);
+            t.setLayer(sc, layer);
+            paintedCrops.remove(surface);
         }
         @Override public void paint(Object tx, Object surface, LiveSwapGeometry.Frame frame) {
+            android.view.SurfaceControl.Transaction t =
+                    (android.view.SurfaceControl.Transaction) tx;
+            android.view.SurfaceControl sc = (android.view.SurfaceControl) surface;
             LiveSwapGeometry.Affine m = frame.local;
             // SurfaceControl's four-float overload is scaleX, skewY, skewX, scaleY.
-            XposedHelpers.callMethod(tx, "setMatrix", surface, (float) m.a, (float) m.b, (float) m.c, (float) m.d);
-            XposedHelpers.callMethod(tx, "setPosition", surface, (float) m.x, (float) m.y);
+            if (setMatrixMethod == null) setMatrixMethod = hidden("setMatrix",
+                    android.view.SurfaceControl.class, float.class, float.class, float.class, float.class);
+            invoke(setMatrixMethod, t, sc, (float) m.a, (float) m.b, (float) m.c, (float) m.d);
+            t.setPosition(sc, (float) m.x, (float) m.y);
+            // v1.0.53: opaque every frame; a stale alpha from another
+            // path made crossing cards translucent ghosts.
+            t.setAlpha(sc, 1f);
+            // v1.0.50: rewrite corner radius EVERY frame in the same
+            // transaction as matrix+position, holding the on-screen
+            // radius constant. Skipping it let the old-scale radius
+            // drift to full-round mid-animation, then snap back at
+            // finish (user-observed flash). First/last frames match
+            // the steady-state radius exactly.
+            float radius = frame.leashCornerRadius();
+            if (radius > 0) {
+                if (setCornerRadiusMethod == null) setCornerRadiusMethod = hidden(
+                        "setCornerRadius", android.view.SurfaceControl.class, float.class);
+                invoke(setCornerRadiusMethod, t, sc, radius);
+            }
+            if (paintedCrops.containsKey(surface)) return;
             LiveSwapGeometry.Affine content = frame.contentFromBuffer;
             double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY;
             double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
@@ -391,12 +446,24 @@ final class MiStepLiveSwapSession {
             }
             android.graphics.Rect crop = new android.graphics.Rect((int) Math.floor(minX),
                     (int) Math.floor(minY), (int) Math.ceil(maxX), (int) Math.ceil(maxY));
-            XposedHelpers.callMethod(tx, "setWindowCrop", surface, crop);
-            XposedHelpers.callMethod(tx, "setAlpha", surface, 1f);
-            XposedHelpers.callMethod(tx, "show", surface);
+            if (setWindowCropMethod == null) setWindowCropMethod = hidden("setWindowCrop",
+                    android.view.SurfaceControl.class, android.graphics.Rect.class);
+            if (showMethod == null) showMethod = hidden("show", android.view.SurfaceControl.class);
+            invoke(setWindowCropMethod, t, sc, crop);
+            t.setAlpha(sc, 1f);
+            invoke(showMethod, t, sc);
+            paintedCrops.put(surface, crop);
         }
-        @Override public void apply(Object tx) { XposedHelpers.callMethod(tx, "apply"); }
-        @Override public void close(Object tx) { XposedHelpers.callMethod(tx, "close"); }
+        @Override public void paintAlpha(Object tx, Object surface, float alpha) {
+            ((android.view.SurfaceControl.Transaction) tx).setAlpha(
+                    (android.view.SurfaceControl) surface, alpha);
+        }
+        @Override public void apply(Object tx) {
+            ((android.view.SurfaceControl.Transaction) tx).apply();
+        }
+        @Override public void close(Object tx) {
+            ((android.view.SurfaceControl.Transaction) tx).close();
+        }
         void execute(Runnable action) { XposedHelpers.callMethod(executor, "execute", action); }
         @Override public void committed(Object tx, Runnable completion) {
             XposedHelpers.callMethod(tx, "addTransactionCommittedListener",
@@ -431,17 +498,13 @@ final class MiStepLiveSwapSession {
                 XposedHelpers.callMethod(transitions, "onAbort", known);
         }
         @Override public Animation animate(long duration, Consumer<Double> frame, Runnable end) {
-            android.animation.ValueAnimator animator = android.animation.ValueAnimator.ofFloat(0f, 1f);
-            animator.setDuration(duration);
-            // Match the original lift/drop motion: quick departure, eased settle, no
-            // linear cross-fade that makes the two panes appear to teleport.
-            animator.setInterpolator(new android.view.animation.PathInterpolator(.34f, .69f, .1f, 1f));
-            animator.addUpdateListener(value -> frame.accept(((Float) value.getAnimatedValue()).doubleValue()));
-            animator.addListener(new android.animation.AnimatorListenerAdapter() {
-                @Override public void onAnimationEnd(android.animation.Animator value) { end.run(); }
-            });
-            animator.start();
-            return animator::cancel;
+            // v1.0.52: symmetric smootherstep, shrink+travel in
+            // lockstep; front-loaded curve narrowed the card first.
+            VsyncAnim.Handle handle = VsyncAnim.start("live-swap", duration,
+                    fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                    fraction -> frame.accept((double) fraction), end,
+                    message -> de.robv.android.xposed.XposedBridge.log("[Mi Step] " + message));
+            return handle::cancel;
         }
     }
 }

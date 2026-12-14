@@ -322,9 +322,16 @@ final class QuickAppPicker {
         }
     }
     private static final class SelectionMark extends View {
+        private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", Typeface.NORMAL);
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         int order;
-        SelectionMark(Context context) { super(context); }
+        private int cachedOrder = Integer.MIN_VALUE;
+        private String cachedText = "";
+        SelectionMark(Context context) {
+            super(context);
+            paint.setTypeface(MEDIUM);
+            paint.setTextAlign(Paint.Align.CENTER);
+        }
         @Override protected void onDraw(Canvas canvas) {
             float center = getWidth() / 2f;
             float radius = center - dp(getContext(), 1.5f);
@@ -335,10 +342,9 @@ final class QuickAppPicker {
             if (order > 0) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(Color.WHITE);
-                paint.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-                paint.setTextAlign(Paint.Align.CENTER);
                 paint.setTextSize(12 * getResources().getDisplayMetrics().scaledDensity);
-                canvas.drawText(String.valueOf(order), center, (getHeight() - paint.ascent() - paint.descent()) / 2f, paint);
+                if (cachedOrder != order) { cachedOrder = order; cachedText = Integer.toString(order); }
+                canvas.drawText(cachedText, center, (getHeight() - paint.ascent() - paint.descent()) / 2f, paint);
             }
         }
     }

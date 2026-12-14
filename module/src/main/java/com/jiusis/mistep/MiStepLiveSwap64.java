@@ -167,11 +167,18 @@ final class MiStepLiveSwap64 {
             }
             return tokens;
         }
+        java.util.Set<Object> stillPeerTokens() {
+            java.util.Set<Object> still = new java.util.HashSet<>();
+            if (flip != null) for (LiveTaskSwapDriver.Peer peer : flip.peers)
+                if (peer.still) still.add(peer.task.token);
+            return still;
+        }
         boolean start() throws Exception {
-            Object wct = pair != null ? pair.windowTransaction(retainedPeerTokens(false))
+            Object wct = pair != null ? pair.windowTransaction(retainedPeerTokens(false),
+                    stillPeerTokens())
                     : single.windowTransaction(false);
             if (pair != null) pair.arm(controller.getClass().getClassLoader());
-            session = new MiStepLiveSwapSession(backend, this, tasks, 300L);
+            session = new MiStepLiveSwapSession(backend, this, tasks, LiveSwapGeometry.ANIM_MS);
             return session.start(wct);
         }
         @Override public boolean mayStart() { return current.getAsBoolean() && !cancelled; }
@@ -213,7 +220,9 @@ final class MiStepLiveSwap64 {
         }
         @Override public void input(Object tx, LiveSwapGeometry.Frame[] frames) {
             if (!mayStart()) throw new IllegalStateException("64 scene changed during live frame");
-            if (flip != null) for (int i = 0; i < flip.peers.length; i++) peer(i);
+            // v1.0.43: peers were identity-validated at preflight/resolve and
+            // are re-validated in peersFinish; re-running the full reflective
+            // peer check every animation frame was pure jank.
             input.accept(frames);
         }
         @Override public void cancelFinishing() { cancelled = true; }
@@ -281,7 +290,8 @@ final class MiStepLiveSwap64 {
             } catch (Throwable error) { uncertain = true; ready.accept(error); }
         }
         Object inverseTransaction() throws Exception {
-            return pair != null ? pair.reverseWindowTransaction(retainedPeerTokens(true))
+            return pair != null ? pair.reverseWindowTransaction(retainedPeerTokens(true),
+                    stillPeerTokens())
                     : single.windowTransaction(true);
         }
         void peersFinish(Object tx, boolean original) {

@@ -2,9 +2,10 @@ package com.jiusis.mistep;
 
 import android.content.Context;
 import android.graphics.Outline;
+import android.graphics.Typeface;
 import android.graphics.Rect;
 import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
+import android.content.res.ColorStateList;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.PlaybackState;
@@ -69,6 +70,29 @@ final class MiStepNativeMedia extends FrameLayout {
     private int lyricRows = 5;
     private float fit = 1f;
     private final Runnable lyricsLayoutRefresh = this::renderLyric;
+    // A10 caches: header title view (was requireViewById+getIdentifier on
+    // every lyric tick), last rendered lyric signature, and update merging.
+    private TextView headerTitle;
+    private String renderedText;
+    private int renderedLine = -2, renderedLines, renderedBase;
+    private boolean renderedStyled;
+    private boolean updatePending;
+    private final Runnable scheduledUpdate = () -> { updatePending = false; update(); };
+
+    /** Coalesce bursts of top-media changes into one main-thread update;
+     *  update() reads the latest source data, so the final state is the
+     *  same as running every queued update in turn. */
+    private void scheduleUpdate() {
+        if (updatePending) return;
+        updatePending = true;
+        MAIN.post(scheduledUpdate);
+    }
+
+    private TextView headerTitle() {
+        if (headerTitle == null && player != null)
+            headerTitle = (TextView) child("header_title");
+        return headerTitle;
+    }
 
     static void install(ClassLoader loader) {
         if (installed) return;
@@ -150,7 +174,7 @@ final class MiStepNativeMedia extends FrameLayout {
                     MAIN.post(() -> {
                         for (WeakReference<MiStepNativeMedia> ref : new ArrayList<>(listeners)) {
                             MiStepNativeMedia page = ref.get();
-                            if (page != null && page.active) page.update();
+                            if (page != null && page.active) page.scheduleUpdate();
                         }
                     });
                 }
@@ -161,7 +185,7 @@ final class MiStepNativeMedia extends FrameLayout {
     private static void notifyPages() {
         for (WeakReference<MiStepNativeMedia> ref : new ArrayList<>(listeners)) {
             MiStepNativeMedia page = ref.get();
-            if (page != null && page.active) page.update();
+            if (page != null && page.active) page.scheduleUpdate();
         }
     }
 
@@ -169,10 +193,17 @@ final class MiStepNativeMedia extends FrameLayout {
         super(context);
         setClipChildren(true);
         setClipToPadding(true);
-        GradientDrawable material = new GradientDrawable();
-        material.setColor(0xb2353f49);
-        material.setCornerRadius(MiStepOs4Controls.cornerRadius(context));
-        setBackground(material);
+        // v1.0.64: same glass language as the top toolbar page (connectivity
+        // card / sliders): translucent wallpaper-tinted panel instead of the
+        // old opaque dark-grey card, plus the shared double-stroke frame
+        // (outer white highlight + inner dark hairline) as foreground so the
+        // native player's own background cannot cover the border. The top
+        // panel behind already draws the blurred wallpaper, so the frosted
+        // look comes from that showing through this translucent layer.
+        float radiusPx = MiStepOs4Controls.cornerRadius(context);
+        setBackground(HyperOsStyle.glassPanel(context, 28f));
+        setForeground(HyperOsStyle.frameStroke(radiusPx,
+                Math.max(1, HyperOsStyle.dp(context, 0.75f))));
         setClipToOutline(true);
         setOutlineProvider(new ViewOutlineProvider() {
             @Override public void getOutline(View v, Outline o) {
@@ -182,12 +213,14 @@ final class MiStepNativeMedia extends FrameLayout {
         empty = new TextView(context);
         empty.setText("暂无播放内容");
         empty.setTextSize(14);
+        empty.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         empty.setGravity(Gravity.CENTER);
         empty.setTextColor(HyperOsStyle.textPrimary(context));
         addView(empty, new LayoutParams(-1, -1));
         lyrics = new TextView(context);
         lyrics.setText("暂无歌词");
         lyrics.setTextColor(HyperOsStyle.textPrimary(context));
+        lyrics.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         lyrics.setGravity(Gravity.CENTER);
         lyrics.setMaxLines(5);
         lyrics.setEllipsize(TextUtils.TruncateAt.END);
@@ -239,6 +272,7 @@ final class MiStepNativeMedia extends FrameLayout {
                 clearLyricController();
                 MiStepOs4Controls.failed("native music lyric binding", e);
             }
+            applyGlassStyle();
             renderLyric();
             player.setVisibility(View.VISIBLE);
             empty.setVisibility(View.GONE);
@@ -271,12 +305,14 @@ final class MiStepNativeMedia extends FrameLayout {
     }
 
     private void createPlayer() throws Exception {
+        headerTitle = null;
         ClassLoader loader = getContext().getClassLoader();
         if (legacy) {
             View root = LayoutInflater.from(getContext()).inflate(resource("layout", "media_session_view"), this, false);
             Object holder = XposedHelpers.newInstance(XposedHelpers.findClass(
                     "com.android.systemui.media.controls.ui.view.MediaViewHolder", loader), root);
             XposedHelpers.setAdditionalInstanceField(root, "mistep.media.holder", holder);
+            root.setBackground(null);
             player = root;
             seekBar = root.requireViewById(resource("id", "media_progress_bar"));
             addView(root, 0, new LayoutParams(-1, -2));
@@ -303,6 +339,7 @@ final class MiStepNativeMedia extends FrameLayout {
         seekBar = root.requireViewById(resource("id", "media_progress_bar"));
         seekBar.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         root.setLayoutDirection(View.LAYOUT_DIRECTION_LOCALE);
+        root.setBackground(null);
         XposedHelpers.setAdditionalInstanceField(root, "mistep.media.holder", holder);
         player = root;
         addView(root, 0, new LayoutParams(-1, -2));
@@ -446,25 +483,36 @@ final class MiStepNativeMedia extends FrameLayout {
                 ? timeline.windowAt(position,lyricRows)
                 : new MediaLyrics.Window(lookingUp ? "正在获取歌词…" : "暂无歌词",0,1);
         String text=window.text.isEmpty()?"♪":window.text;
-        if (!TextUtils.equals(lyrics.getText(), text) || window.currentLine >= 0) {
-            if (timeline.hasLyrics() && window.lineCount > 1 && player != null) {
-                SpannableStringBuilder styled=new SpannableStringBuilder(text);
+        // A10: rebuild the styled lyric only when something it depends on
+        // changed (text, current line, line count, styled-or-plain, base
+        // colour). Ticks that land on the same line previously rebuilt the
+        // Spannable and re-set the text, forcing a relayout every time.
+        boolean styled = timeline.hasLyrics() && window.lineCount > 1 && player != null;
+        int base = styled ? headerTitle().getCurrentTextColor() : 0;
+        if (!text.equals(renderedText) || window.currentLine != renderedLine
+                || window.lineCount != renderedLines || styled != renderedStyled
+                || base != renderedBase) {
+            renderedText = text; renderedLine = window.currentLine;
+            renderedLines = window.lineCount; renderedStyled = styled; renderedBase = base;
+            if (styled) {
+                SpannableStringBuilder styledText=new SpannableStringBuilder(text);
                 int start=0;
                 for (int row=0;row<window.lineCount;row++) {
                     int end=start;
                     while(end<text.length()&&text.charAt(end)!='\n')end++;
-                    int base=((TextView)child("header_title")).getCurrentTextColor();
                     int alpha=row==window.currentLine?255:92;
-                    styled.setSpan(new ForegroundColorSpan(Color.argb(alpha,Color.red(base),Color.green(base),Color.blue(base))),
+                    styledText.setSpan(new ForegroundColorSpan(Color.argb(alpha,Color.red(base),Color.green(base),Color.blue(base))),
                             start,end,Spannable.SPAN_EXCLUSIVE_EXCLUSIVE);
                     start=Math.min(text.length(),end+1);
                 }
-                lyrics.setText(styled);
+                lyrics.setText(styledText);
             } else lyrics.setText(text);
         }
-        lyrics.setAlpha(timeline.hasLyrics() ? 1f : .55f);
-        lyrics.setVisibility(View.VISIBLE);
-        if (player != null) lyrics.setTextColor(((TextView)child("header_title")).getTextColors());
+        float alpha = timeline.hasLyrics() ? 1f : .55f;
+        if (lyrics.getAlpha() != alpha) lyrics.setAlpha(alpha);
+        if (lyrics.getVisibility() != View.VISIBLE) lyrics.setVisibility(View.VISIBLE);
+        if (player != null && lyrics.getTextColors() != headerTitle().getTextColors())
+            lyrics.setTextColor(headerTitle().getTextColors());
         long delay = timeline.nextDelay(position, speed, playing);
         if (bound && delay >= 0) MAIN.postDelayed(lyricTick, delay);
     }
@@ -482,6 +530,7 @@ final class MiStepNativeMedia extends FrameLayout {
         metadataLyrics = extraLyrics = currentLyrics = "";
         fallbackLyrics = lookupKey = "";
         timeline = MediaLyrics.EMPTY;
+        renderedText = null; renderedLine = -2;
         lyrics.setText("暂无歌词");
         lyrics.setVisibility(View.GONE);
     }
@@ -530,7 +579,7 @@ final class MiStepNativeMedia extends FrameLayout {
         album.setImageResource(resource("drawable", "ic_music_note"));
         album.setImageTintList(android.content.res.ColorStateList.valueOf(0x99ffffff));
         album.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        album.setBackgroundColor(0x18ffffff);
+        album.setBackgroundColor(0x668a97a5);
         ((ImageView) child("icon")).setImageDrawable(null);
         ((ImageView) child("media_bg")).setImageDrawable(null);
         String[] icons = {"miuix_action_icon_favorite_normal_light", "ic_media_prev", "ic_media_play_light", "ic_media_next"};
@@ -541,7 +590,7 @@ final class MiStepNativeMedia extends FrameLayout {
             action.setAlpha(.45f);
             action.setVisibility(i < icons.length ? View.VISIBLE : View.INVISIBLE);
             action.setImageDrawable(i < icons.length ? getContext().getDrawable(resource("drawable", icons[i])) : null);
-            action.setImageTintList(android.content.res.ColorStateList.valueOf(0xffffffff));
+            action.setImageTintList(ColorStateList.valueOf(HyperOsStyle.textPrimary(getContext())));
         }
         if (legacy) for (String name : new String[] {"actionPrev", "actionPlayPause", "actionNext"})
             child(name).setVisibility(View.GONE);
@@ -551,7 +600,7 @@ final class MiStepNativeMedia extends FrameLayout {
         output.setAlpha(.45f);
         ImageView outputIcon = (ImageView) child("media_seamless_image");
         outputIcon.setImageResource(resource("drawable", "ic_media_seamless"));
-        outputIcon.setImageTintList(android.content.res.ColorStateList.valueOf(0xffffffff));
+        outputIcon.setImageTintList(ColorStateList.valueOf(HyperOsStyle.textPrimary(getContext())));
         outputIcon.setEnabled(false);
         outputIcon.setOnClickListener(null);
         child("media_seamless").setEnabled(false);
@@ -562,10 +611,52 @@ final class MiStepNativeMedia extends FrameLayout {
         seek.setProgress(0);
         seek.setSecondaryProgress(0);
         seek.setAlpha(.45f);
+        applyGlassStyle();
         player.setVisibility(View.VISIBLE);
         empty.setVisibility(View.GONE);
         renderLyric();
         requestLayout();
+    }
+
+    /**
+     * v1.0.64 style-only unification with the top toolbar page: primary /
+     * secondary text colours and the model-name typeface, accent seek bar,
+     * and the native blurred-album background faded so the panel's blurred
+     * wallpaper shows through (frosted glass instead of a solid card).
+     * Called after every native bind / placeholder render because the OEM
+     * controller rewrites colours and the background image on bind; no
+     * playback state, listeners or layout are touched. Bound action icons
+     * keep their native tint (favourite state etc.); only the placeholder
+     * tints them, in showPlaceholder.
+     */
+    private void applyGlassStyle() {
+        if (player == null) return;
+        Context context = getContext();
+        int primary = HyperOsStyle.textPrimary(context);
+        int secondary = HyperOsStyle.textSecondary(context);
+        Typeface medium = Typeface.create("sans-serif-medium", Typeface.NORMAL);
+        TextView title = (TextView) child("header_title");
+        title.setTextColor(primary);
+        title.setTypeface(medium);
+        TextView artist = (TextView) child("header_artist");
+        artist.setTextColor(secondary);
+        artist.setTypeface(medium);
+        for (String name : new String[]{"media_elapsed_time", "media_total_time"}) {
+            TextView time = (TextView) child(name);
+            time.setTextColor(secondary);
+            time.setTypeface(medium);
+        }
+        lyrics.setTextColor(primary);
+        View bg = child("media_bg");
+        bg.setAlpha(0.38f);
+        if (seekBar instanceof SeekBar) {
+            SeekBar seek = (SeekBar) seekBar;
+            ColorStateList accent = ColorStateList.valueOf(HyperOsStyle.CONTROL_ACCENT);
+            seek.setProgressTintList(accent);
+            seek.setThumbTintList(accent);
+            seek.setProgressBackgroundTintList(ColorStateList.valueOf(
+                    HyperOsStyle.dark(context) ? 0x8c454a54 : 0x8c68717e));
+        }
     }
 
     private void round(View view, String dimension) {
@@ -635,6 +726,7 @@ final class MiStepNativeMedia extends FrameLayout {
     }
 
     private void releasePlayer() {
+        headerTitle = null;
         unbind();
         if (player != null) {
             XposedHelpers.removeAdditionalInstanceField(player, "mistep.media.holder");
@@ -669,6 +761,8 @@ final class MiStepNativeMedia extends FrameLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        MAIN.removeCallbacks(scheduledUpdate);
+        updatePending = false;
         listeners.removeIf(ref -> ref.get() == null || ref.get() == this);
         releasePlayer();
         super.onDetachedFromWindow();

@@ -17,10 +17,18 @@ final class LiveTaskSwapDriver {
         final LiveSwapGeometry.Task task;
         final Object controller;
         final int userId;
+        // v1.0.51: still (frozen) peer must stay WCT-hidden for the
+        // whole flip; retainSideRoots unhiding it revived Douyin
+        // audio mid-swap (user-observed brief leak).
+        final boolean still;
         Peer(LiveSwapGeometry.Task task, Object controller, int userId) {
+            this(task, controller, userId, false);
+        }
+        Peer(LiveSwapGeometry.Task task, Object controller, int userId, boolean still) {
             if (task == null || controller == null || userId < 0)
                 throw new IllegalArgumentException("peer identity missing");
             this.task = task; this.controller = controller; this.userId = userId;
+            this.still = still;
         }
     }
 
@@ -111,11 +119,16 @@ final class LiveTaskSwapDriver {
     static final class SideRoot {
         final int id, userId;
         final Object token, controller;
+        final boolean still;
         SideRoot(int id, int userId, Object token, Object controller) {
+            this(id, userId, token, controller, false);
+        }
+        SideRoot(int id, int userId, Object token, Object controller, boolean still) {
             if (id < 0 || userId < 0 || token == null || controller == null)
                 throw new IllegalArgumentException("side root identity missing");
             this.id = id; this.userId = userId;
             this.token = token; this.controller = controller;
+            this.still = still;
         }
     }
 

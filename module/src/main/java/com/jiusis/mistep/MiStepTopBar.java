@@ -452,7 +452,7 @@ final class MiStepTopBar extends FrameLayout {
             title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
             title.setContentDescription(compact ? "Mi Step，点按选择竖向窗口应用"
-                    : "Mi Step，双指上下滑动翻转顶部，点按打开横屏窗口");
+                    : "Mi Step，点按打开或关闭顶部窗口，双指上下滑动翻转顶部");
             title.setOnClickListener(view -> {
                 android.util.Log.i("MiStepProbe", "pill button click label=Mi Step title");
                 listener.onOpenLandscape();

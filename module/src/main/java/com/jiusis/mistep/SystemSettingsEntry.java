@@ -100,6 +100,15 @@ final class SystemSettingsEntry {
                         }
                         if (iconState != null) {
                             view.setImageDrawable(iconState.newDrawable(view.getResources()));
+                            // Cap at the same ~44dp box as native rows
+                            // (WLAN etc.); the raw PNG intrinsic size
+                            // otherwise overflows the card and covers text.
+                            float density = view.getResources().getDisplayMetrics().density;
+                            int box = Math.round(44 * density);
+                            android.view.ViewGroup.LayoutParams lp = view.getLayoutParams();
+                            if (lp != null) { lp.width = box; lp.height = box; view.setLayoutParams(lp); }
+                            view.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                            view.setAdjustViewBounds(true);
                             view.setVisibility(View.VISIBLE);
                         }
                     } catch (Throwable error) {

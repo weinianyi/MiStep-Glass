@@ -1,10 +1,40 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1000292" android:versionName="1.0.38">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1000325" android:versionName="1.0.39">
   <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
   <uses-permission android:name="android.permission.INTERNET" />
+  <!-- Only an app signed with the same key can hold this, so the
+       SystemUI-side open receiver cannot be forged by other apps. -->
+  <permission android:name="com.jiusis.mistep.permission.OPEN_WORKSPACE"
+      android:protectionLevel="signature" />
+  <uses-permission android:name="com.jiusis.mistep.permission.OPEN_WORKSPACE" />
   <application android:hasCode="true" android:extractNativeLibs="false" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="MiStep-Glass">
     <provider android:name=".WorkspaceSettingsProvider" android:authorities="com.jiusis.mistep.settings" android:directBootAware="true" android:exported="true" />
     <activity android:name=".SettingsActivity" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" android:exported="true" android:theme="@style/Theme.MiStep.Settings" />
+    <activity android:name=".OpenWorkspaceActivity" android:exported="true"
+        android:excludeFromRecents="true" android:noHistory="true"
+        android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+    <!-- Desktop icon lives on this alias so the quick-open switch can
+         hide/show it (component enable/disable) without uninstalling.
+         Settings stay reachable via the system Settings entry. -->
+    <activity-alias android:name=".LauncherAlias"
+        android:targetActivity=".OpenWorkspaceActivity"
+        android:exported="true" android:enabled="true"
+        android:icon="@mipmap/ic_launcher" android:label="MiStep-Glass">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
+    </activity-alias>
+    <service android:name=".WorkspaceTileService" android:exported="true"
+        android:label="MiStep-Glass" android:icon="@drawable/ic_tile_foot"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+      <intent-filter>
+        <action android:name="android.service.quicksettings.action.QS_TILE" />
+      </intent-filter>
+      <meta-data android:name="android.service.quicksettings.ACTIVE_TILE" android:value="false" />
+      <meta-data android:name="android.service.quicksettings.TOGGLEABLE_TILE" android:value="false" />
+    </service>
     <!-- Settings scope provides only the native module settings entry. -->
     <meta-data android:name="xposedmodule" android:value="true" />
     <meta-data android:name="xposeddescription" android:value="MiStep-Glass：系统主区域缩放与三个真实副任务。" />

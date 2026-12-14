@@ -1,15 +1,11 @@
 package com.jiusis.mistep;
 
-import android.animation.Animator;
-import android.animation.AnimatorListenerAdapter;
-import android.animation.ValueAnimator;
 import android.graphics.Canvas;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.view.animation.AccelerateDecelerateInterpolator;
 import android.widget.FrameLayout;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -35,7 +31,7 @@ final class MiStepTopTaskTransition {
     private float collectionFrameScale=-1f;
     private Runnable nativeRestore;
     private boolean liveSurfaceAtEnd;
-    private ValueAnimator animator;
+    private VsyncAnim.Handle animator;
     private volatile boolean closed;
     private boolean attached, firstDraw, collapsed, revealing;
     private boolean collectionPrepared, collectionStarted;
@@ -120,7 +116,7 @@ final class MiStepTopTaskTransition {
         face.postOnAnimation(()->{
             if(closed)return;
             if(!current.getAsBoolean() || !validLiveSurface()) {close();return;}
-            animate(1f,0f,160L,()->{
+            animate(1f,0f,LiveSwapGeometry.ANIM_MS,()->{
                 applyCollectionScale(0f);
                 log.accept("upper live main collapsed; collection handoff");
                 handoff();
@@ -149,7 +145,7 @@ final class MiStepTopTaskTransition {
         revealing=true;
         if(collectionView!=null) {
             // Shell now owns the task matrix; animate only its original SurfaceView parent.
-            animate(0f,1f,180L,()->{
+            animate(0f,1f,LiveSwapGeometry.ANIM_MS,()->{
                 log.accept("upper live collection expanded");
                 close();
             });
@@ -159,7 +155,7 @@ final class MiStepTopTaskTransition {
             log.accept("upper live main surface unavailable; skip reveal");
             close();return;
         }
-        animate(0f,1f,180L,()->{
+        animate(0f,1f,LiveSwapGeometry.ANIM_MS,()->{
             applyLiveFrame(1f);
             log.accept("upper live main surface expanded");
             close();
@@ -168,13 +164,11 @@ final class MiStepTopTaskTransition {
 
     private void animate(float from,float to,long duration,Runnable end) {
         if(closed)return;
-        ValueAnimator next=ValueAnimator.ofFloat(from,to);
-        animator=next;
-        next.setDuration(duration);
-        next.setInterpolator(new AccelerateDecelerateInterpolator());
-        next.addUpdateListener(value->{
+        VsyncAnim.Handle[] holder=new VsyncAnim.Handle[1];
+        holder[0]=VsyncAnim.start("top-transition",duration,
+                fraction -> (float) LiveSwapGeometry.slideEasing(fraction), eased->{
             if(!current.getAsBoolean()) {close();return;}
-            float fraction=(Float)value.getAnimatedValue();
+            float fraction=from+(to-from)*eased;
             if(collectionView!=null && revealing) {
                 // Zero until admission, then start moving immediately. A .14 hold
                 // exposed a miniature task during the asynchronous native handoff.
@@ -184,14 +178,11 @@ final class MiStepTopTaskTransition {
                 close();return;
             }
             face.invalidate();
-        });
-        next.addListener(new AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(Animator animation) {
-                if(closed || animator!=animation)return;
-                animator=null;end.run();
-            }
-        });
-        next.start();
+        },()->{
+            if(closed || animator!=holder[0])return;
+            animator=null;end.run();
+        },log);
+        animator=holder[0];
     }
 
     void close() {
@@ -207,7 +198,7 @@ final class MiStepTopTaskTransition {
         Runnable restore=nativeRestore;nativeRestore=null;
         if(restore!=null)try {restore.run();}
         catch(Throwable error) {log.accept("upper live main state restore: "+error);}
-        ValueAnimator old=animator;animator=null;
+        VsyncAnim.Handle old=animator;animator=null;
         if(old!=null)old.cancel();
         host.removeCallbacks(timeout);host.removeOnAttachStateChangeListener(attachment);
         if(attached) {

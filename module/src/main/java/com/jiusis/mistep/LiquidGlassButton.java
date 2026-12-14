@@ -17,6 +17,7 @@ final class LiquidGlassButton extends TextView {
     private float energy;
     private ValueAnimator energyAnimator;
     private final LiquidGlassDrawable glass;
+    private final int[] location = new int[2];
 
     LiquidGlassButton(final Context context, String str, float f, int i, final float f2, boolean z, boolean z2) {
         super(context);
@@ -48,9 +49,8 @@ final class LiquidGlassButton extends TextView {
 
     @Override // android.widget.TextView, android.view.View
     protected void onDraw(Canvas canvas) {
-        int[] iArr = new int[2];
-        getLocationOnScreen(iArr);
-        this.glass.setScreenPosition(iArr[0], iArr[1]);
+        getLocationOnScreen(location);
+        this.glass.setScreenPosition(location[0], location[1]);
         this.glass.setPress(getWidth() * 0.5f, getHeight() * 0.48f, this.energy);
         this.glass.draw(canvas);
         super.onDraw(canvas);

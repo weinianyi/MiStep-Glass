@@ -9,6 +9,7 @@ final class MiStepSwapOverlayFrames implements LiveTaskSwapDriver.Overlays {
         final float x,y;
         Row(Object surface,float x,float y) {this.surface=surface;this.x=x;this.y=y;}
     }
+    private static java.lang.reflect.Method setMatrixMethod;
     private final Row[] rows;
     private final LiveSwapZoom.Zoom start,end;
     private boolean closed;
@@ -23,10 +24,21 @@ final class MiStepSwapOverlayFrames implements LiveTaskSwapDriver.Overlays {
         float f=(float)Math.max(0,Math.min(1,fraction));
         float scale=start.scale+(end.scale-start.scale)*f;
         float x=start.x+(end.x-start.x)*f,y=start.y+(end.y-start.y)*f;
+        // v1.0.43: cached hidden-method handle on the per-frame path.
+        android.view.SurfaceControl.Transaction tx=
+                (android.view.SurfaceControl.Transaction)transaction;
+        if(setMatrixMethod==null)try{
+            setMatrixMethod=android.view.SurfaceControl.Transaction.class.getMethod(
+                    "setMatrix",android.view.SurfaceControl.class,
+                    float.class,float.class,float.class,float.class);
+            setMatrixMethod.setAccessible(true);
+        }catch(Throwable error){throw new IllegalStateException("setMatrix",error);}
         for(Row row:rows) {
-            if(!Boolean.TRUE.equals(XposedHelpers.callMethod(row.surface,"isValid")))continue;
-            XposedHelpers.callMethod(transaction,"setMatrix",row.surface,scale,0f,0f,scale);
-            XposedHelpers.callMethod(transaction,"setPosition",row.surface,row.x+x,row.y+y);
+            android.view.SurfaceControl sc=(android.view.SurfaceControl)row.surface;
+            if(!sc.isValid())continue;
+            try{setMatrixMethod.invoke(tx,sc,scale,0f,0f,scale);}
+            catch(Throwable error){throw new IllegalStateException("overlay frame",error);}
+            tx.setPosition(sc,row.x+x,row.y+y);
         }
     }
     @Override public void finish(Object transaction,boolean original) {paint(transaction,original?0:1);}

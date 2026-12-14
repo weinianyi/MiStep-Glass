@@ -1,6 +1,5 @@
 package com.jiusis.mistep;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -20,7 +19,7 @@ import de.robv.android.xposed.XposedHelpers;
 /** Short visual bridge while the original tasks exchange owners. Never owns a task/leash. */
 final class SwapPreview {
     static final int EXCHANGE = 0, COLLECT = 1, PROMOTE = 2, LIVE_EXCHANGE = 3;
-    static final long DURATION_MS = 300L;
+    static final long DURATION_MS = LiveSwapGeometry.ANIM_MS;
     private final FrameLayout parent;
     private final FrameLayout overlayRoot;
     private final WindowManager overlayWindowManager;
@@ -34,7 +33,7 @@ final class SwapPreview {
     private final int sideColumnToX;
     private final int sideColumnTop;
     private final int sideColumnHeight;
-    private final ValueAnimator animator;
+    private VsyncAnim.Handle animator;
     private Runnable firstFrameAction;
     private boolean firstFrameDrawn;
     private boolean started;
@@ -193,13 +192,7 @@ final class SwapPreview {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
         } catch (Throwable ignored) {}
         overlayWindowManager.addView(overlayRoot, overlayParams);
-        animator = ValueAnimator.ofFloat(0f, 1f);
-        animator.setDuration(DURATION_MS);
-        animator.setInterpolator(new android.view.animation.PathInterpolator(0.22f, 0.61f, 0.21f, 1f));
-        animator.addUpdateListener(a -> {
-            float f = (Float) a.getAnimatedValue();
-            overlay.setFraction(f);
-        });
+        // v1.0.45: vsync clock, created in start() (not constructor).
     }
 
     /** Start only after the opaque bridge has actually reached the screen. */
@@ -212,12 +205,14 @@ final class SwapPreview {
     void start() {
         if (!closed && !started) {
             started = true;
-            animator.start();
+            animator = VsyncAnim.start("swap-preview", DURATION_MS,
+                    fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                    overlay::setFraction, null, null);
             // TaskView may reflow its child surface midway through the same transition.
             // Keep the official geometry, but replace the live cutout with the last
             // captured side image before the compositor can expose an empty surface.
             if (overlay.liveSelected && !overlay.liveMain)
-                overlayRoot.postDelayed(this::seal, 120L);
+                overlayRoot.postDelayed(this::seal, DURATION_MS * 45L / 100L);
         }
     }
 
@@ -246,12 +241,12 @@ final class SwapPreview {
         return out;
     }
 
-    private static RectF interpolate(Rect from, Rect to, float fraction) {
-        return new RectF(
-                from.left + (to.left - from.left) * fraction,
+    private static RectF interpolate(Rect from, Rect to, float fraction, RectF out) {
+        out.set(from.left + (to.left - from.left) * fraction,
                 from.top + (to.top - from.top) * fraction,
                 from.right + (to.right - from.right) * fraction,
                 from.bottom + (to.bottom - from.bottom) * fraction);
+        return out;
     }
 
     private final class BridgeView extends View {
@@ -263,6 +258,8 @@ final class SwapPreview {
         private final boolean liveMain;
         private final Bitmap transitionBackdrop;
         private final Rect backgroundRect = new Rect();
+        private final RectF interpRect = new RectF();
+        private final RectF destinationRect = new RectF();
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final Paint background = new Paint();
         private float fraction;
@@ -314,7 +311,7 @@ final class SwapPreview {
             int checkpoint = canvas.save();
             if (liveSelected && !sealed) {
                 // The selected TaskView is a real live surface below this overlay.
-                canvas.clipOutRect(interpolate(sideFrom, mainTo, fraction));
+                canvas.clipOutRect(interpolate(sideFrom, mainTo, fraction, interpRect));
             }
             if (liveMain) {
                 // 真实主任务表面由宿主逐帧缩进格子；整块主区都挖洞：主任务缩走后
@@ -334,18 +331,18 @@ final class SwapPreview {
                 // Official Mi Step flips the side guideline; keep the full column on
                 // that same path rather than snapping or fading individual cells.
                 float left = sideColumnFromX + (sideColumnToX - sideColumnFromX) * fraction;
-                RectF destination = new RectF(left, sideColumnTop,
+                destinationRect.set(left, sideColumnTop,
                         left + sideColumn.getWidth(),
                         sideColumnTop + sideColumnHeight);
-                canvas.drawBitmap(sideColumn, null, destination, paint);
+                canvas.drawBitmap(sideColumn, null, destinationRect, paint);
             }
             if (!liveMain && main != null && !main.isRecycled()) {
-                canvas.drawBitmap(main, null, interpolate(mainFrom, sideTo, fraction), paint);
+                canvas.drawBitmap(main, null, interpolate(mainFrom, sideTo, fraction, interpRect), paint);
             }
             // The growing destination is painted last, matching its role as the new main
             // window and keeping the two live applications distinct throughout the bridge.
             if (side != null && !side.isRecycled() && (!liveSelected || sealed)) {
-                canvas.drawBitmap(side, null, interpolate(sideFrom, mainTo, fraction), paint);
+                canvas.drawBitmap(side, null, interpolate(sideFrom, mainTo, fraction, interpRect), paint);
             }
             canvas.restoreToCount(checkpoint);
             if (!firstFrameDrawn) {
@@ -382,7 +379,7 @@ final class SwapPreview {
         }
         if (closed) return;
         closed = true;
-        animator.cancel();
+        if (animator != null) animator.cancel();
         try { overlayWindowManager.removeView(overlayRoot); }
         catch (Throwable error) {
             // Release the caller's drawing lease on a failed removal too; do not

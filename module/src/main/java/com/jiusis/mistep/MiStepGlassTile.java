@@ -23,6 +23,12 @@ final class MiStepGlassTile extends View {
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF rect = new RectF();
+    private final Path path = new Path();
+    private static final float[][] FINDERS = {{4f, 4f}, {14.5f, 4f}, {4f, 14.5f}};
+    private static final float[][] MODULES_DENSE = {{12, 12}, {15, 12}, {18, 12}, {12, 15},
+            {18, 15}, {15, 18}, {18, 18}, {12, 18}, {15, 15}};
+    private static final float[][] MODULES = {{12, 12}, {18, 12}, {15, 15}, {12, 18}, {18, 18}};
 
     MiStepGlassTile(Context context, int kind, String label, boolean iconOnly, Runnable action) {
         super(context);
@@ -77,9 +83,9 @@ final class MiStepGlassTile extends View {
     private void drawIcon(Canvas c) {
         switch (kind) {
             case WIFI: {
-                c.drawArc(new RectF(3, 5, 21, 21), 215, 110, false, line);
-                c.drawArc(new RectF(6.2f, 8.2f, 17.8f, 19.8f), 215, 110, false, line);
-                c.drawArc(new RectF(9.2f, 11.2f, 14.8f, 16.8f), 215, 110, false, line);
+                rect.set(3, 5, 21, 21); c.drawArc(rect, 215, 110, false, line);
+                rect.set(6.2f, 8.2f, 17.8f, 19.8f); c.drawArc(rect, 215, 110, false, line);
+                rect.set(9.2f, 11.2f, 14.8f, 16.8f); c.drawArc(rect, 215, 110, false, line);
                 fill.setColor(0xffffffff);
                 c.drawCircle(12, 18.6f, 1.25f, fill);
                 break;
@@ -95,7 +101,7 @@ final class MiStepGlassTile extends View {
                 // Standard Bluetooth rune (feather geometry): vertical spine
                 // with two right-pointing triangles and crossing diagonals.
                 // The old path drew a left spine with a bowtie, unreadable.
-                Path p = new Path();
+                Path p = path; p.reset();
                 p.moveTo(7.5f, 7.5f); p.lineTo(16.5f, 16.5f); p.lineTo(12, 21.5f);
                 p.lineTo(12, 2.5f); p.lineTo(16.5f, 7.5f); p.lineTo(7.5f, 16.5f);
                 c.drawPath(p, line);
@@ -113,7 +119,7 @@ final class MiStepGlassTile extends View {
                 break;
             }
             case SCAN: {
-                Path p = new Path();
+                Path p = path; p.reset();
                 p.moveTo(4, 8); p.lineTo(4, 5.5f); p.quadTo(4, 4, 5.5f, 4); p.lineTo(8, 4);
                 p.moveTo(16, 4); p.lineTo(18.5f, 4); p.quadTo(20, 4, 20, 5.5f); p.lineTo(20, 8);
                 p.moveTo(20, 16); p.lineTo(20, 18.5f); p.quadTo(20, 20, 18.5f, 20); p.lineTo(16, 20);
@@ -135,23 +141,20 @@ final class MiStepGlassTile extends View {
      * Replaces the old card outline that rendered as a solid white block.
      */
     private void drawQr(Canvas c, boolean dense) {
-        float[][] finders = {{4f, 4f}, {14.5f, 4f}, {4f, 14.5f}};
-        for (float[] f : finders) {
-            c.drawRoundRect(new RectF(f[0], f[1], f[0] + 5.5f, f[1] + 5.5f), 1.4f, 1.4f, line);
+        for (float[] f : FINDERS) {
+            rect.set(f[0], f[1], f[0] + 5.5f, f[1] + 5.5f);
+            c.drawRoundRect(rect, 1.4f, 1.4f, line);
             fill.setStyle(Paint.Style.FILL);
             fill.setColor(0xffffffff);
-            c.drawRoundRect(new RectF(f[0] + 1.9f, f[1] + 1.9f, f[0] + 3.6f, f[1] + 3.6f),
-                    0.5f, 0.5f, fill);
+            rect.set(f[0] + 1.9f, f[1] + 1.9f, f[0] + 3.6f, f[1] + 3.6f);
+            c.drawRoundRect(rect, 0.5f, 0.5f, fill);
         }
         // Module dots in the remaining field (deterministic pattern).
-        float[][] modules = dense
-                ? new float[][]{{12, 12}, {15, 12}, {18, 12}, {12, 15}, {18, 15},
-                        {15, 18}, {18, 18}, {12, 18}, {15, 15}}
-                : new float[][]{{12, 12}, {18, 12}, {15, 15}, {12, 18}, {18, 18}};
         fill.setStyle(Paint.Style.FILL);
         fill.setColor(0xffffffff);
-        for (float[] m : modules) {
-            c.drawRoundRect(new RectF(m[0], m[1], m[0] + 2f, m[1] + 2f), 0.4f, 0.4f, fill);
+        for (float[] m : dense ? MODULES_DENSE : MODULES) {
+            rect.set(m[0], m[1], m[0] + 2f, m[1] + 2f);
+            c.drawRoundRect(rect, 0.4f, 0.4f, fill);
         }
         // Timing dots between finders.
         c.drawCircle(12, 6.75f, 0.8f, fill);

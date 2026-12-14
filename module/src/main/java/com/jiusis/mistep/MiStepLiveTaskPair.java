@@ -169,6 +169,10 @@ final class MiStepLiveTaskPair {
     }
 
     Object windowTransaction(Object[] otherSideTokens) throws Exception {
+        return windowTransaction(otherSideTokens, null);
+    }
+    Object windowTransaction(Object[] otherSideTokens,
+            java.util.Set<Object> stillTokens) throws Exception {
         Object wct = Class.forName("android.window.WindowContainerTransaction").getDeclaredConstructor().newInstance();
         set(wct, "setWindowingMode", secondToken, 0);
         set(wct, "setInterceptBackPressedOnTaskRoot", secondToken, false);
@@ -194,19 +198,25 @@ final class MiStepLiveTaskPair {
         set(wct, "setInterceptBackPressedOnTaskRoot", firstToken, true);
         set(wct, "setTaskTrimmableFromRecents", firstToken, false);
         set(wct, "reorder", firstToken, true);
-        retainSideRoots(wct, otherSideTokens);
+        retainSideRoots(wct, otherSideTokens, stillTokens);
         return wct;
     }
 
     /** Keep visible side roots above the opaque fullscreen task in the role change itself. */
-    private void retainSideRoots(Object wct, Object[] otherSideTokens) {
+    private void retainSideRoots(Object wct, Object[] otherSideTokens,
+            java.util.Set<Object> stillTokens) {
         if (otherSideTokens == null) return;
         for (Object side : otherSideTokens) {
             if (side == null || side.equals(firstToken) || side.equals(secondToken)) continue;
-            set(wct, "setHidden", side, false);
+            // v1.0.51: a still peer stays hidden+unfocusable for the
+            // whole flip. Unhiding it here revived its lifecycle and
+            // Douyin leaked audio until the next suppress pass; the
+            // leash still travels visually under manual paint.
+            boolean still = stillTokens != null && stillTokens.contains(side);
+            set(wct, "setHidden", side, still);
             set(wct, "setForceTranslucent", side, true);
             set(wct, "setAlwaysOnTop", side, true);
-            set(wct, "setFocusable", side, true);
+            set(wct, "setFocusable", side, !still);
             set(wct, "reorder", side, true);
         }
     }
@@ -221,6 +231,10 @@ final class MiStepLiveTaskPair {
     }
 
     Object reverseWindowTransaction(Object[] otherSideTokens) throws Exception {
+        return reverseWindowTransaction(otherSideTokens, null);
+    }
+    Object reverseWindowTransaction(Object[] otherSideTokens,
+            java.util.Set<Object> stillTokens) throws Exception {
         waitingCancel = true;
         originalInfoSeen = false;
         Object wct = Class.forName("android.window.WindowContainerTransaction").getDeclaredConstructor().newInstance();
@@ -248,7 +262,7 @@ final class MiStepLiveTaskPair {
             XposedHelpers.callMethod(wct, "addInsetsSource", secondToken, caption, 0,
                     android.view.WindowInsets.Type.captionBar(),
                     android.graphics.Insets.of(0, ((Rect) captionFrame).height(), 0, 0), null, 20);
-        retainSideRoots(wct, otherSideTokens);
+        retainSideRoots(wct, otherSideTokens, stillTokens);
         return wct;
     }
 

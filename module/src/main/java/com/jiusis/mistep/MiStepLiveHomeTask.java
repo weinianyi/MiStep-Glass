@@ -94,7 +94,9 @@ final class MiStepLiveHomeTask {
                         || Boolean.TRUE.equals(XposedHelpers.callMethod(task, "hasParentTask"))
                         || owner(task) != side.controller
                         || !side.token.equals(XposedHelpers.getObjectField(side.controller, "mTaskToken"))) continue;
-                ShellCompat.transaction(organizer, wct, "setHidden", side.token, false);
+                // v1.0.51: still side root stays hidden (see Pair).
+                ShellCompat.transaction(organizer, wct, "setHidden", side.token, side.still);
+                ShellCompat.transaction(organizer, wct, "setFocusable", side.token, !side.still);
                 ShellCompat.transaction(organizer, wct, "setForceTranslucent", side.token, true);
                 ShellCompat.transaction(organizer, wct, "setAlwaysOnTop", side.token, true);
                 ShellCompat.transaction(organizer, wct, "reorder", side.token, true);

@@ -130,6 +130,7 @@ final class MiStepScanner {
             final int color = 0xff7d888f;
             circle = new View(context) {
                 final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                final android.graphics.Path path = new android.graphics.Path();
                 protected void onDraw(android.graphics.Canvas canvas) {
                     int saved = canvas.save();
                     float size = Math.min(getWidth(), getHeight()) * .6f;
@@ -142,16 +143,16 @@ final class MiStepScanner {
                         canvas.drawText("支", 12, 20, paint);
                     } else if (provider == 0) {
                         canvas.drawOval(1, 3, 16, 15, paint); canvas.drawOval(9, 10, 23, 21, paint);
-                        android.graphics.Path tails = new android.graphics.Path();
+                        android.graphics.Path tails = path; tails.reset();
                         tails.moveTo(4, 12); tails.lineTo(3, 17); tails.lineTo(9, 14);
                         tails.moveTo(17, 19); tails.lineTo(21, 23); tails.lineTo(20, 17);
                         canvas.drawPath(tails, paint);
                         paint.setColor(color);
-                        for (float[] point : new float[][]{{6,8},{11,8},{13,14.5f},{18,14.5f}})
-                            canvas.drawCircle(point[0], point[1], 1, paint);
+                        canvas.drawCircle(6, 8, 1, paint); canvas.drawCircle(11, 8, 1, paint);
+                        canvas.drawCircle(13, 14.5f, 1, paint); canvas.drawCircle(18, 14.5f, 1, paint);
                     } else {
                         paint.setStyle(android.graphics.Paint.Style.STROKE); paint.setStrokeWidth(1.8f);
-                        android.graphics.Path wallet = new android.graphics.Path();
+                        android.graphics.Path wallet = path; wallet.reset();
                         wallet.addRoundRect(2, 5, 22, 20, 3, 3, android.graphics.Path.Direction.CW);
                         canvas.drawPath(wallet, paint); canvas.drawLine(3, 9, 21, 9, paint);
                         canvas.drawLine(16, 12, 22, 12, paint); canvas.drawLine(16, 16, 22, 16, paint);

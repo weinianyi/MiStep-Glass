@@ -306,6 +306,7 @@ final class MiStepDesktopLaunchBridge {
             ArrayList<Bundle> candidates = new ArrayList<>(state.retained ? state.recentsRows : state.rows);
             if (!state.retained && state.topLaunch != null) candidates.add(state.topLaunch);
             Bundle found = null;
+            boolean foundFocused = false;
             Object lock = XposedHelpers.getObjectField(atms, "mGlobalLock");
             synchronized (lock) {
                 Object root = XposedHelpers.getObjectField(atms, "mRootWindowContainer");
@@ -325,7 +326,12 @@ final class MiStepDesktopLaunchBridge {
                     Object task = XposedHelpers.callStaticMethod(container, "fromBinder", binder);
                     if (task == null || XposedHelpers.getIntField(task, "mTaskId") != taskId
                             || !Integer.valueOf(6).equals(XposedHelpers.callMethod(task, "getWindowingMode"))) continue;
-                    if (!homeFocused && (row != state.topLaunch || focused != task)) continue;
+                    // v1.0.61: a message can make the retained side task
+                    // itself the focused root; rejecting then sends the
+                    // native launch into the hidden mode6 task (desktop
+                    // icon does nothing). Exact retained row + focused
+                    // task is as safe as the topLaunch exception.
+                    if (!homeFocused && focused != task) continue;
                     Object info = XposedHelpers.callMethod(task, "getTaskInfo");
                     Object token = XposedHelpers.getObjectField(info, "token");
                     android.content.ComponentName component = (android.content.ComponentName)
@@ -336,10 +342,24 @@ final class MiStepDesktopLaunchBridge {
                             || !binder.equals(XposedHelpers.callMethod(token, "asBinder"))
                             || Boolean.TRUE.equals(XposedHelpers.callMethod(info, "hasParentTask"))
                             || component == null || !pkg.equals(component.getPackageName())
-                            || !TaskLaunchIdentity.matches(context.getPackageManager(),
-                                    launch.getComponent(), info)) continue;
-                    if (found != null) return false;
+                            // v1.0.61: message intents can re-root the task
+                            // (base becomes chat/trampoline), failing the
+                            // launcher-component identity check. Retained
+                            // rows are exact token/taskId/user/display/
+                            // mode6/package matches; that is sufficient.
+                            || (!state.retained && !TaskLaunchIdentity.matches(
+                                    context.getPackageManager(),
+                                    launch.getComponent(), info))) continue;
+                    if (found != null) {
+                        // Same package, multiple retained tasks: prefer
+                        // the focused one instead of abandoning to native.
+                        if (focused == task && !foundFocused) {
+                            found = row; foundFocused = true;
+                        } else if (!foundFocused) return false;
+                        continue;
+                    }
                     found = row;
+                    foundFocused = focused == task;
                 }
             }
             if (found == null) return false;

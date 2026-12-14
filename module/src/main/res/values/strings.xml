@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shortcut_open_workspace_short">进入工作台</string>
+    <string name="shortcut_open_workspace_long">MiStep-Glass 进入工作台</string>
+    <string name="shortcut_settings_short">MiStep 设置</string>
+    <string name="shortcut_settings_long">MiStep-Glass 设置</string>
+</resources>

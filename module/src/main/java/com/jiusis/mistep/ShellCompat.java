@@ -15,19 +15,46 @@ final class ShellCompat {
 
     private ShellCompat() {}
 
+    // A6: a loaded class's declared-method table never changes, so cache
+    // the answer instead of re-walking getDeclaredMethods() (which copies
+    // the whole method array) on hot paths. Key is Class + name + full
+    // signature (parameter count, or the exact parameter Class list --
+    // list equality compares Class identity, so same-named parameter types
+    // from different class loaders cannot collide).
+    private static final java.util.concurrent.ConcurrentHashMap<Object, Boolean>
+            hasMethodCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static Boolean cachedHasMethod(Object key,
+            java.util.function.BooleanSupplier probe) {
+        Boolean hit = hasMethodCache.get(key);
+        if (hit != null) return hit;
+        boolean result = probe.getAsBoolean();
+        // Bound growth from any dynamically generated classes; clearing is
+        // safe, entries simply re-probe on next use.
+        if (hasMethodCache.size() > 4096) hasMethodCache.clear();
+        hasMethodCache.put(key, result);
+        return result;
+    }
+
     static boolean hasMethod(Class<?> type, String name, int count) {
-        for (Class<?> c = type; c != null; c = c.getSuperclass())
-            for (Method method : c.getDeclaredMethods())
-                if (method.getName().equals(name) && method.getParameterCount() == count) return true;
-        return false;
+        return cachedHasMethod(java.util.Arrays.asList(type, name, count), () -> {
+            for (Class<?> c = type; c != null; c = c.getSuperclass())
+                for (Method method : c.getDeclaredMethods())
+                    if (method.getName().equals(name) && method.getParameterCount() == count) return true;
+            return false;
+        });
     }
 
     static boolean hasMethod(Class<?> type, String name, Class<?>... parameters) {
-        for (Class<?> c = type; c != null; c = c.getSuperclass()) {
-            try { c.getDeclaredMethod(name, parameters); return true; }
-            catch (NoSuchMethodException absent) { }
-        }
-        return false;
+        return cachedHasMethod(
+                java.util.Arrays.asList(type, name,
+                        new ArrayList<>(java.util.Arrays.asList(parameters))), () -> {
+            for (Class<?> c = type; c != null; c = c.getSuperclass()) {
+                try { c.getDeclaredMethod(name, parameters); return true; }
+                catch (NoSuchMethodException absent) { }
+            }
+            return false;
+        });
     }
 
     static void loadConstraints(Object set, Object context, int xml) {

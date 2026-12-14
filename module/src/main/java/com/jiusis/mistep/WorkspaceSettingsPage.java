@@ -43,16 +43,16 @@ import java.util.concurrent.Executors;
 /** Settings use the installed system Settings resources and layout proportions. */
 final class WorkspaceSettingsPage extends FrameLayout {
     private static final int HOME = 0, CONTROL = 1, HEADER = 2, SWAP = 3, LOGS = 4, GESTURE = 5,
-            ABOUT = 6, DONATE = 7, DONOR_THANKS = 8;
+            ABOUT = 6, DONATE = 7, DONOR_THANKS = 8, QUICK = 9, ORIGINAL = 10, MAINTAINER_DONATE = 11;
     private static final long DONOR_REFRESH_MS = 30_000;
     private static final int BLUE = HyperOsStyle.CONTROL_ACCENT;
     // 本版维护者（大石头）主页。酷安地址留空时关于页显示「酷安（待补充）」且不跳转。
-    private static final String MAINTAINER_GITHUB_URL = "https://github.com/weinianyi";
+    private static final String MAINTAINER_GITHUB_URL = "https://github.com/weinianyi/MiStep-Glass";
     private static final String MAINTAINER_COOLAPK_URL = "https://www.coolapk.com/u/2762332";
     private final SettingsActivity activity;
     private final boolean dark;
     private final int primary, secondary, surface;
-    private final int[] scrollPositions = new int[DONOR_THANKS + 1];
+    private final int[] scrollPositions = new int[MAINTAINER_DONATE + 1];
     private final SharedPreferences aboutPreferences;
     private final DonorFeed donorFeed;
     private final ExecutorService donorWorker = Executors.newSingleThreadExecutor();
@@ -64,7 +64,6 @@ final class WorkspaceSettingsPage extends FrameLayout {
     private boolean started, donorRefreshing, donorRefreshFailed;
     private int donationMethod;
     private boolean donationTemporarilyHidden;
-    private boolean originalAuthorExpanded;
     private Dialog donationDialog;
     private final RuntimeLogController runtimeLogs;
     private TextView logStatus, logPreview;
@@ -89,6 +88,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         aboutPreferences = activity.createDeviceProtectedStorageContext()
                 .getSharedPreferences("about_settings", android.content.Context.MODE_PRIVATE);
         donorFeed = new DonorFeed(activity);
+        QuickOpen.syncDesktopIcon(activity);
         donationMethod = state == null ? 0 : state.getInt("donation_method", 0);
         donationTemporarilyHidden = state != null && state.getBoolean("donation_temporary_hidden", false);
         dark = (getResources().getConfiguration().uiMode & 48) == 32;
@@ -103,7 +103,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
                 System.arraycopy(saved, 0, scrollPositions, 0, Math.min(saved.length, scrollPositions.length));
         }
         int restored = state == null ? HOME : state.getInt("settings_page", HOME);
-        show(restored >= HOME && restored <= DONOR_THANKS ? restored : HOME, false);
+        show(restored >= HOME && restored <= MAINTAINER_DONATE ? restored : HOME, false);
     }
 
     void save(Bundle state) {
@@ -120,12 +120,13 @@ final class WorkspaceSettingsPage extends FrameLayout {
 
     boolean goBack() {
         if (screen == HOME) return false;
-        show(screen == DONATE || screen == DONOR_THANKS ? ABOUT : HOME, true);
+        show(screen == DONATE || screen == DONOR_THANKS ? ORIGINAL
+                : screen == ORIGINAL || screen == MAINTAINER_DONATE ? ABOUT : HOME, true);
         return true;
     }
 
     private void show(int next, boolean animate) {
-        if (next == DONATE && donationHidden()) next = ABOUT;
+        if (next == DONATE && donationHidden()) next = ORIGINAL;
         boolean enteringDonorPage = next == DONOR_THANKS && screen != DONOR_THANKS;
         if (next != DONOR_THANKS) {
             removeCallbacks(donorRefresh);
@@ -151,13 +152,18 @@ final class WorkspaceSettingsPage extends FrameLayout {
         String title = next == CONTROL ? "控制中心按钮" : next == HEADER ? "底栏按钮"
                 : next == SWAP ? "主副交换逻辑" : next == LOGS ? "运行日志"
                 : next == GESTURE ? "唤出手势" : next == ABOUT ? "关于 MiStep-Glass"
-                : next == DONATE ? "支持 MiStep" : next == DONOR_THANKS ? "捐赠致谢" : "MiStep-Glass";
+                : next == DONATE ? "支持 MiStep" : next == DONOR_THANKS ? "捐赠致谢"
+                : next == QUICK ? "快捷开关" : next == ORIGINAL ? "原项目与致谢"
+                : next == MAINTAINER_DONATE ? "捐赠支持" : "MiStep-Glass";
         activity.setPageTitle(title);
         if (next == HOME) home();
         else if (next == LOGS) logs();
         else if (next == SWAP) swap();
         else if (next == GESTURE) gesture();
+        else if (next == QUICK) quickOpen();
         else if (next == ABOUT) about();
+        else if (next == ORIGINAL) originalAuthor();
+        else if (next == MAINTAINER_DONATE) maintainerDonate();
         else if (next == DONATE) donate();
         else if (next == DONOR_THANKS) donorThanks();
         else buttons(next == CONTROL ? WorkspaceOptions.CONTROL_IDS : WorkspaceOptions.HEADER_IDS);
@@ -188,6 +194,8 @@ final class WorkspaceSettingsPage extends FrameLayout {
                         options.entryGesture, EntryGestureSettings.lineHidden(activity))),
                 () -> show(GESTURE, true));
         divider(interaction);
+        menu(interaction, "快捷开关", quickOpenSummary(), () -> show(QUICK, true));
+        divider(interaction);
         LinearLayout lockRow = row();
         TextView lockLabel = text("锁屏时保留 MiStep-Glass", 17, primary);
         lockLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -207,13 +215,15 @@ final class WorkspaceSettingsPage extends FrameLayout {
         menu(diagnostics, "运行日志", "诊断信息与问题反馈", () -> show(LOGS, true));
         add(diagnostics, 0, 0);
         LinearLayout about = card();
-        menu(about, "关于 MiStep-Glass", "维护者与原作者", () -> show(ABOUT, true));
+        menu(about, "关于 MiStep-Glass", "维护者与捐赠", () -> show(ABOUT, true));
         add(about, 12, 0);
     }
 
     private void about() {
         ImageView icon = new ImageView(activity);
-        icon.setImageDrawable(activity.getApplicationInfo().loadIcon(activity.getPackageManager()));
+        icon.setImageResource(getResources().getIdentifier(
+                "ic_about_icon", "drawable", activity.getPackageName()));
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams iconSize = new LinearLayout.LayoutParams(dp(76), dp(76));
         iconSize.gravity = Gravity.CENTER_HORIZONTAL;
@@ -246,7 +256,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         add(forkNote, 0, 22);
         section("维护者 · 大石头");
         LinearLayout maintainer = card();
-        menu(maintainer, "GitHub", "weinianyi", () -> openLink(MAINTAINER_GITHUB_URL));
+        menu(maintainer, "GitHub", "weinianyi / MiStep-Glass", () -> openLink(MAINTAINER_GITHUB_URL));
         divider(maintainer);
         if (MAINTAINER_COOLAPK_URL.isEmpty()) {
             LinearLayout coolapk = row();
@@ -265,24 +275,22 @@ final class WorkspaceSettingsPage extends FrameLayout {
         } else {
             menu(maintainer, "酷安", "维护者主页", () -> openLink(MAINTAINER_COOLAPK_URL));
         }
+        divider(maintainer);
+        menu(maintainer, "捐赠支持", "请大石头吃根冰棍", () -> show(MAINTAINER_DONATE, true));
         add(maintainer, 0, 12);
-        LinearLayout original = card();
-        LinearLayout originalHeader = row();
-        LinearLayout originalLabels = new LinearLayout(activity);
-        originalLabels.setOrientation(LinearLayout.VERTICAL);
-        originalLabels.addView(text("原作者 · 君九思 JIUSI", 17, primary));
-        TextView originalSummary = text("原项目作者与项目仓库", 14, secondary);
-        LinearLayout.LayoutParams summaryLp = new LinearLayout.LayoutParams(-1, -2);
-        summaryLp.topMargin = dp(3);
-        originalLabels.addView(originalSummary, summaryLp);
-        originalHeader.addView(originalLabels, new LinearLayout.LayoutParams(0, -2, 1));
-        TextView originalIndicator = text(originalAuthorExpanded ? "收起 ▴" : "展开 ▾", 14, secondary);
-        originalIndicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        originalHeader.addView(originalIndicator, new LinearLayout.LayoutParams(-2, -2));
-        LinearLayout originalBody = new LinearLayout(activity);
-        originalBody.setOrientation(LinearLayout.VERTICAL);
-        originalBody.setVisibility(originalAuthorExpanded ? VISIBLE : GONE);
-        divider(originalBody);
+        // Original-author attribution lives on a secondary page behind
+        // a small footer link, per maintainer request; nothing removed.
+        TextView originalLink = text("原项目与致谢", 12, secondary);
+        originalLink.setGravity(Gravity.CENTER);
+        originalLink.setPadding(dp(16), dp(14), dp(16), dp(14));
+        originalLink.setOnClickListener(v -> show(ORIGINAL, true));
+        add(originalLink, 0, 0);
+    }
+
+    /** Secondary page: original author JIUSIS, repo, donate, thanks. */
+    private void originalAuthor() {
+        section("原作者 · 君九思 JIUSIS");
+        LinearLayout originalBody = card();
         menu(originalBody, "项目仓库", "GitHub · JIUSIS / MiStep",
                 () -> openLink("https://github.com/JIUSIS/MiStep"));
         divider(originalBody);
@@ -292,17 +300,6 @@ final class WorkspaceSettingsPage extends FrameLayout {
         divider(originalBody);
         menu(originalBody, "抖音", "原作者动态",
                 () -> openLink("https://www.iesdouyin.com/share/user/MS4wLjABAAAAwO_VlPNVbWRMdL5IKWyZmlYsgQWp1F7242NaGaChouEgyhgSH3A1vufR90CNWshx?u_code=4af0205jm7b6&did=MS4wLjABAAAAcPUqe1yfW2XQDXt_6aKgTqt-iCG5oBjpQ1-IXRV42TiF3OQp2aRnEMkkL9D98zEJ&iid=MS4wLjABAAAABcarNUFlFQX1acVALzLVSpihiFYInZAz1hvCeN41hTtxk8oCmzazMurlvhbTkIfi&with_sec_did=1&sec_uid=MS4wLjABAAAAwO_VlPNVbWRMdL5IKWyZmlYsgQWp1F7242NaGaChouEgyhgSH3A1vufR90CNWshx&from_ssr=1&from_aid=1128&timestamp=1794330190"));
-        originalHeader.setContentDescription(originalAuthorExpanded
-                ? "原作者 · 君九思 JIUSI，点按收起" : "原作者 · 君九思 JIUSI，点按展开");
-        originalHeader.setOnClickListener(v -> {
-            originalAuthorExpanded = !originalAuthorExpanded;
-            originalBody.setVisibility(originalAuthorExpanded ? VISIBLE : GONE);
-            originalIndicator.setText(originalAuthorExpanded ? "收起 ▴" : "展开 ▾");
-            originalHeader.setContentDescription(originalAuthorExpanded
-                    ? "原作者 · 君九思 JIUSI，点按收起" : "原作者 · 君九思 JIUSI，点按展开");
-        });
-        // Donation entries belong to the original author; keep them inside
-        // the collapsed original-author card, not as top-level items.
         boolean showDonation = !donationHidden();
         divider(originalBody);
         if (showDonation) {
@@ -314,17 +311,125 @@ final class WorkspaceSettingsPage extends FrameLayout {
             divider(originalBody);
         }
         menu(originalBody, "捐赠致谢", "感谢支持 MiStep 的朋友", () -> show(DONOR_THANKS, true));
+        add(originalBody, 0, 12);
         if (showDonation) {
             TextView hint = text("纯为爱发电 · 长按捐赠入口可关闭", 12, secondary);
             hint.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(-1, -2);
-            hintLp.topMargin = dp(8);
-            hintLp.bottomMargin = dp(4);
-            originalBody.addView(hint, hintLp);
+            add(hint, 0, 0);
         }
-        original.addView(originalHeader);
-        original.addView(originalBody);
-        add(original, 0, 12);
+    }
+
+    /**
+     * Maintainer (大石头) donation page: same WeChat/Alipay tab switch
+     * as the original author's page; only the selected QR shows. The
+     * QR images are cropped to the code itself (no name/nickname).
+     */
+    private int maintainerDonationMethod;
+
+    private void maintainerDonate() {
+        TextView note = text("白天上班，晚上折腾。觉得值，就请我吃根冰棍，让这一步走得更远。",
+                15, primary);
+        note.setGravity(Gravity.CENTER);
+        note.setLineSpacing(dp(6), 1f);
+        note.setPadding(dp(12), 0, dp(12), 0);
+        add(note, 18, 8);
+        TextView hint = text("点按看大图 · 长按保存到相册", 12, secondary);
+        hint.setGravity(Gravity.CENTER);
+        add(hint, 0, 20);
+
+        LinearLayout methods = new LinearLayout(activity);
+        methods.setPadding(dp(4), dp(4), dp(4), dp(4));
+        methods.setBackground(shape(dark ? 0xff292c32 : 0xffe7e9ed, 8));
+        TextView[] tabs = new TextView[2];
+        FrameLayout qrFrame = new FrameLayout(activity);
+        qrFrame.setBackground(shape(0xffffffff, 8));
+        qrFrame.setPadding(dp(4), dp(4), dp(4), dp(4));
+        ImageView qr = new ImageView(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int width = MeasureSpec.getSize(widthSpec);
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY));
+            }
+        };
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrFrame.addView(qr, new FrameLayout.LayoutParams(-1, -2));
+        Runnable select = () -> {
+            int selected = maintainerDonationMethod == 1 ? 1 : 0;
+            String label = selected == 0 ? "微信" : "支付宝";
+            String resource = selected == 0
+                    ? "donate_maintainer_wechat" : "donate_maintainer_alipay";
+            int id = getResources().getIdentifier(resource, "drawable",
+                    activity.getPackageName());
+            for (int i = 0; i < tabs.length; i++) {
+                tabs[i].setSelected(i == selected);
+                tabs[i].setTextColor(i == selected
+                        ? (i == 0 ? 0xff078047 : 0xff1677ff) : secondary);
+                tabs[i].setBackground(i == selected ? shape(0xffffffff, 6) : null);
+            }
+            qr.setImageResource(id);
+            qr.setContentDescription(label + "收款二维码，点按看大图，长按保存");
+            qr.setOnClickListener(v -> showQrLarge(id, label));
+            qr.setOnLongClickListener(v -> { saveQr(id, label); return true; });
+        };
+        for (int i = 0; i < tabs.length; i++) {
+            final int method = i;
+            TextView tab = text(i == 0 ? "微信" : "支付宝", 16, primary);
+            tab.setGravity(Gravity.CENTER);
+            tab.setTypeface(Typeface.create("sans-serif-medium", 0));
+            tab.setMinHeight(dp(44));
+            tab.setPadding(dp(8), dp(10), dp(8), dp(10));
+            tab.setOnClickListener(v -> { maintainerDonationMethod = method; select.run(); });
+            tabs[i] = tab;
+            methods.addView(tab, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        add(methods, 0, 16);
+        add(qrFrame, 0, 18);
+        TextView thanks = text("谢谢你的喜欢与支持", 13, secondary);
+        thanks.setGravity(Gravity.CENTER);
+        add(thanks, 6, 0);
+        select.run();
+    }
+
+    private void showQrLarge(int resourceId, String label) {
+        Dialog dialog = new Dialog(activity);
+        ImageView image = new ImageView(activity);
+        image.setImageResource(resourceId);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setContentDescription(label + "收款二维码大图");
+        image.setOnClickListener(v -> dialog.dismiss());
+        image.setOnLongClickListener(v -> { saveQr(resourceId, label); return true; });
+        dialog.setContentView(image);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(0xff000000));
+            window.setLayout(-1, -1);
+        }
+        dialog.show();
+    }
+
+    private void saveQr(int resourceId, String label) {
+        try {
+            android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeResource(
+                    getResources(), resourceId);
+            if (bitmap == null) throw new IllegalStateException("decode");
+            android.content.ContentValues values = new android.content.ContentValues();
+            values.put(android.provider.MediaStore.Images.Media.DISPLAY_NAME,
+                    "MiStep-Glass-" + label + "收款码.png");
+            values.put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png");
+            values.put(android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_PICTURES + "/MiStep-Glass");
+            Uri uri = activity.getContentResolver().insert(
+                    android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+            if (uri == null) throw new IllegalStateException("insert");
+            try (java.io.OutputStream out = activity.getContentResolver().openOutputStream(uri)) {
+                if (out == null || !bitmap.compress(
+                        android.graphics.Bitmap.CompressFormat.PNG, 100, out))
+                    throw new IllegalStateException("write");
+            }
+            Toast.makeText(activity, "已保存到相册 Pictures/MiStep-Glass", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(activity, "保存失败，请截图保存", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void donorThanks() {
@@ -465,7 +570,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
             menu(panel, "临时关闭", "本次隐藏，重新打开设置后恢复", () -> {
                 dialog.dismiss();
                 donationTemporarilyHidden = true;
-                show(ABOUT, false);
+                show(ORIGINAL, false);
                 Toast.makeText(activity, "本次已隐藏，重新打开设置后恢复", Toast.LENGTH_SHORT).show();
             });
             divider(panel);
@@ -482,7 +587,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
             TextView confirm = dialogAction("永久关闭", true, () -> {
                 if (closeDonationPermanently()) {
                     dialog.dismiss();
-                    show(ABOUT, false);
+                    show(ORIGINAL, false);
                     Toast.makeText(activity, "捐赠入口已永久关闭", Toast.LENGTH_SHORT).show();
                 }
             });
@@ -797,6 +902,76 @@ final class WorkspaceSettingsPage extends FrameLayout {
         return mode == WorkspaceOptions.BOTTOM_CENTER_OUTWARD ? "底部向外滑" : "状态栏向内滑";
     }
 
+
+    private String quickOpenSummary() {
+        boolean tile = QuickOpen.tileEnabled(activity);
+        boolean shortcut = QuickOpen.shortcutEnabled(activity);
+        if (tile && shortcut) return "磁贴已开启 · 桌面图标显示中";
+        if (tile) return "磁贴已开启 · 桌面图标已隐藏";
+        if (shortcut) return "桌面图标显示中";
+        return "磁贴 / 桌面图标";
+    }
+
+    /** 快捷开关子页：开关即全部操作，开自动创建、关自动删除/禁用。 */
+    private void quickOpen() {
+        section("状态栏磁贴");
+        LinearLayout tileCard = card();
+        quickSwitchRow(tileCard, "磁贴按钮", "开：自动添加磁贴，点按进工作台；关：自动移除磁贴",
+                QuickOpen.tileEnabled(activity), checked -> {
+                    QuickOpen.setTileEnabled(activity, checked);
+                    QuickOpen.requestSilentTile(activity, checked, result -> {
+                        if (result == 1) {
+                            toast(checked ? "磁贴已添加，下拉控制中心点按进入工作台"
+                                    : "磁贴已关闭并移除");
+                        } else {
+                            toast(checked
+                                    ? "磁贴未能自动添加，请下拉控制中心 → 编辑，手动把「MiStep-Glass」拖入"
+                                    : "磁贴已关闭；若控制中心里还在，编辑里拖除即可");
+                        }
+                    });
+                });
+        add(tileCard, 0, 12);
+
+        section("桌面图标");
+        LinearLayout shortcutCard = card();
+        quickSwitchRow(shortcutCard, "桌面图标",
+                "开：桌面显示 MiStep-Glass 图标，点按进工作台；关：直接隐藏图标（不是删除/卸载）",
+                QuickOpen.shortcutEnabled(activity), checked -> {
+                    QuickOpen.setShortcutEnabled(activity, checked);
+                    toast(checked ? "桌面图标已显示"
+                            : "桌面图标已隐藏，可从系统设置 MiStep-Glass 入口回来开启");
+                });
+        add(shortcutCard, 0, 0);
+        TextView note = text("桌面图标点按直接进工作台，长按图标可进「MiStep 设置」。"
+                + "隐藏后仍可从系统设置里的 MiStep-Glass 入口、磁贴或唤出手势进入，不会锁死。",
+                13, secondary);
+        note.setPadding(dp(16), dp(10), dp(16), 0);
+        note.setLineSpacing(dp(4), 1f);
+        add(note, 0, 0);
+    }
+
+    private void quickSwitchRow(LinearLayout group, String title, String summary,
+            boolean checked, java.util.function.Consumer<Boolean> onChange) {
+        LinearLayout row = row();
+        LinearLayout labels = new LinearLayout(activity);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(text(title, 17, primary));
+        TextView detail = text(summary, 14, secondary);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(3);
+        labels.addView(detail, lp);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch toggle = settingsSwitch(title, checked);
+        row.addView(toggle, new LinearLayout.LayoutParams(-2, -2));
+        toggle.setOnCheckedChangeListener((button, value) -> onChange.accept(value));
+        row.setOnClickListener(v -> toggle.toggle());
+        group.addView(row);
+    }
+
+    private void toast(String message) {
+        Toast.makeText(activity, message, Toast.LENGTH_LONG).show();
+    }
+
     private void gesture() {
         WorkspaceOptions options = WorkspaceSettingsStore.read(activity);
         boolean lineHidden = EntryGestureSettings.lineHidden(activity);
@@ -968,9 +1143,14 @@ final class WorkspaceSettingsPage extends FrameLayout {
     }
 
     private final class ModeDiagram extends View {
+        private static final Typeface MEDIUM = Typeface.create("sans-serif-medium", 0);
         final int mode;
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ModeDiagram(int mode) { super(activity); this.mode = mode; setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO); }
+        final RectF rect = new RectF();
+        ModeDiagram(int mode) {
+            super(activity); this.mode = mode; setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            paint.setTypeface(MEDIUM); paint.setTextSize(12); paint.setTextAlign(Paint.Align.CENTER);
+        }
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             float scale = Math.min(getWidth() / 280f, getHeight() / 104f);
@@ -996,11 +1176,11 @@ final class WorkspaceSettingsPage extends FrameLayout {
             }
         }
         void fill(Canvas canvas, float x, float y, float w, float h, int color, float radius) {
-            paint.setColor(color); canvas.drawRoundRect(new RectF(x, y, x + w, y + h), radius, radius, paint);
+            paint.setColor(color); rect.set(x, y, x + w, y + h);
+            canvas.drawRoundRect(rect, radius, radius, paint);
         }
         void label(Canvas canvas, String text, float x, float y, int color) {
-            paint.setColor(color); paint.setTypeface(Typeface.create("sans-serif-medium", 0));
-            paint.setTextSize(12); paint.setTextAlign(Paint.Align.CENTER); canvas.drawText(text, x, y, paint);
+            paint.setColor(color); canvas.drawText(text, x, y, paint);
         }
     }
 }

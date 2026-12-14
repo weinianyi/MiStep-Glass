@@ -104,7 +104,7 @@ public class HostEntry implements IXposedHookLoadPackage {
             return;
         }
         final ClassLoader cl = lpparam.classLoader;
-        log("=== attached to " + SYSTEMUI + " build=1.0.38 render-glass-v2-fix14 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 pill-touch-v2-adaptive stable-integrated-1000292 ===");
+        log("=== attached to " + SYSTEMUI + " build=1.0.39 render-glass-v3-fix16 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 bottom-exit-spy-v1 top-frame-stroke-v1 anim-smooth-v1 align-radius-home-swipe-v1 wedge-prearm-top-stroke-layer-hold-recents-v1 close-badge-v1 wedge-gate-v1 still-v12-reentry-presuppress anim-uniform-shrink-v1 anim-settle-fade-v1 top-plus-restore-v1 entry-wedge-prearm-v1 stable-integrated-1000322 perf-a-tier-v1 anim-exit-ghost-v3-leash still-v14-appops-fullsweep anim-exit-ghost-v4-magnification desktop-launch-v2-focused-retained exit-ghost-v5-viewport-gate drag-label-v1 exit-sweep-identity-v1 native-release-queue-v1 handoff-corner-shadow-fallback-v1 inputsink-container-walk-v1 pill-title-top-toggle-v1 player-glass-v1 quick-open-v1 quick-open-icon-v1 foot-icon-v2 quick-open-v2 incoming-call-v1 tile-silent-v1 donate-tabs-v1 ===");
         try {
             NativeMultiWindowUnlock.install(cl, false);
             MiStepSystemActions.install(cl);
@@ -137,7 +137,7 @@ public class HostEntry implements IXposedHookLoadPackage {
      * Manual floating preferences remain owned by the keyboard.
      */
     private static void hookMiTypeAutoFloating(ClassLoader cl) {
-        log("=== attached to com.xiaomi.type build=1.0.38 render-glass-v2-fix14 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 pill-touch-v2-adaptive stable-integrated-1000292 ===");
+        log("=== attached to com.xiaomi.type build=1.0.39 render-glass-v3-fix16 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 bottom-exit-spy-v1 top-frame-stroke-v1 anim-smooth-v1 align-radius-home-swipe-v1 wedge-prearm-top-stroke-layer-hold-recents-v1 close-badge-v1 wedge-gate-v1 still-v12-reentry-presuppress anim-uniform-shrink-v1 anim-settle-fade-v1 top-plus-restore-v1 entry-wedge-prearm-v1 stable-integrated-1000322 perf-a-tier-v1 anim-exit-ghost-v3-leash still-v14-appops-fullsweep anim-exit-ghost-v4-magnification desktop-launch-v2-focused-retained exit-ghost-v5-viewport-gate drag-label-v1 exit-sweep-identity-v1 native-release-queue-v1 handoff-corner-shadow-fallback-v1 inputsink-container-walk-v1 pill-title-top-toggle-v1 player-glass-v1 quick-open-v1 quick-open-icon-v1 foot-icon-v2 quick-open-v2 incoming-call-v1 tile-silent-v1 donate-tabs-v1 ===");
         try {
             Class<?> service = XposedHelpers.findClass("com.mi.ime.MiInputMethodService", cl);
             XposedHelpers.findAndHookMethod(service, "handleSpacePressureAutoFloating",
@@ -269,7 +269,7 @@ public class HostEntry implements IXposedHookLoadPackage {
      * 与锤子Mi Step的 MagnificationSpecSmt / applyZoomedMatrixSmt 是同一机制的官方版本。
      */
     private void hookSystemServer(ClassLoader cl) {
-        log("=== attached to system_server (android) build=1.0.38 render-glass-v2-fix14 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 pill-touch-v2-adaptive stable-integrated-1000292 ===");
+        log("=== attached to system_server (android) build=1.0.39 render-glass-v3-fix16 upper-task upper-lock upper-adaptive two-finger composed-top top-effective-dpi readable-top upper-config-v3 upper-manual-center upper-dpi242 upper-no-native-caption-v3 upper-roll-return upper-no-main-roll-v1 upper-uniform242 upper-top-raw main-panel-touch whole-app entry-fullscreen clone-launch-users main-reveal transient-entry main-stable-frame recents-coexist fullscreen-entry-parent quick-app-pins quick-app-dialog quick-app-glass system-scope fixed-cc-icons-v6-local-slider-theme upper-live-background-v1 status-island-swap-v1 corner-terminal-v3 swap-panel-stays-collapsed-v2 os3-shell-v5 top-live-roll-v2 ime-focus-v5 top-live-collect-v2 top-insets-v2-first-layout touch-focus-v6 swap-live-overlay-v1 top-native-bars-return-v1 top-direction-no-taskinfo-v1 top-pointer-focus-v1 main-composition-sampling-v1 main-bars-owner-v1 top-live-surface-v3 top-horizontal-dismiss-v1 cc-two-pages-v1 side-preflight-diagnostics-v1 side-launch-bal-v1 top-collect-admission-reveal-v1 lyrics-session-token-v1 lyrics-kugou-album-id-v1 lyrics-miui-qq-id-v1 lyrics-miui-joined-fallback-v1 phone-top-live-config-scope-v2 phone-top-metrics-activity-stack-v1 phone-live-rotation-fit-v1 settings-live-resize-v1 top-portrait-native-dpi-v1 top-local-config-shared-state-v1 top-shared-live-leash-v1 inactive-rotation-cleanup-v1 native-finish-activity-gate-v1 top-independent-pages-v1 top-preserved-window-relaunch-v1 top-portrait-original-density-v1 top-close-surface-lifetime-v1 desktop-top-retained-launch-v2 desktop-top-retained-launch-v4 desktop-top-retained-launch-v5 multiside-swap-visible-v2 rail-fling-v1 side-scroll-v13 donor-feed-v1 fixed-side-compaction-v1 donor-grid-v2 side-touch-viewport-v1 retained-resume-group-v2 tablet-side-scroll-v1 tablet-portrait-tools-v1 tablet-push-reveal-v1 phone-top-back-leash-v2 bottom-exit-spy-v1 top-frame-stroke-v1 anim-smooth-v1 align-radius-home-swipe-v1 wedge-prearm-top-stroke-layer-hold-recents-v1 close-badge-v1 wedge-gate-v1 still-v12-reentry-presuppress anim-uniform-shrink-v1 anim-settle-fade-v1 top-plus-restore-v1 entry-wedge-prearm-v1 stable-integrated-1000322 perf-a-tier-v1 anim-exit-ghost-v3-leash still-v14-appops-fullsweep anim-exit-ghost-v4-magnification desktop-launch-v2-focused-retained exit-ghost-v5-viewport-gate drag-label-v1 exit-sweep-identity-v1 native-release-queue-v1 handoff-corner-shadow-fallback-v1 inputsink-container-walk-v1 pill-title-top-toggle-v1 player-glass-v1 quick-open-v1 quick-open-icon-v1 foot-icon-v2 quick-open-v2 incoming-call-v1 tile-silent-v1 donate-tabs-v1 ===");
         MiStepRecents.install(cl);
         NativeRawInputBridge.install();
         try {
@@ -676,6 +676,10 @@ public class HostEntry implements IXposedHookLoadPackage {
                         setResultCode(MiStepCodes.receive(context, service.getClass().getClassLoader(), intent));
                         return;
                     }
+                    if (StillAudio.ACTION.equals(intent.getAction())) {
+                        setResultCode(StillAudio.receive(context, service.getClass().getClassLoader(), intent));
+                        return;
+                    }
                     if (MiStepTopBack.ACTION.equals(intent.getAction())) {
                         ZoomTarget target=sZoomTarget;
                         if(!sZoomed || target==null)return;
@@ -795,6 +799,7 @@ public class HostEntry implements IXposedHookLoadPackage {
             filter.addAction(MiStepDesktopLaunchBridge.ACTION);
             filter.addAction(MiStepDesktopLaunchBridge.PREPARE_TOP);
             filter.addAction(MiStepCodes.ACTION);
+            filter.addAction(StillAudio.ACTION);
             filter.addAction(MiStepTopBack.ACTION);
             filter.addAction(MiStepWorkspaceBackdrop.ACTION);
             if (Build.VERSION.SDK_INT >= 33) {
@@ -1473,7 +1478,14 @@ public class HostEntry implements IXposedHookLoadPackage {
                         p.args[0] = sLiveSwapZoomSurfaces.route(p.thisObject, target.display,
                                 p.args[0], Boolean.TRUE.equals(sFinalMagnificationSnapshot.get()));
                         java.util.Map<Object, Object> tracked = sMagnifiedSurfaces;
-                        if (!homeFinish && HomeTransitionMagnification.activeOn(target.display)) {
+                        // A9: applyMagnificationSpec recurses over every node,
+                        // but MiStepMagnificationTree.prepare only acts (and
+                        // only reads tracked) at the display root. Copying and
+                        // filtering the whole map at every node was pure waste;
+                        // build the filtered copy once, at the root, with the
+                        // same contents prepare saw there before.
+                        if (p.thisObject == target.display && !homeFinish
+                                && HomeTransitionMagnification.activeOn(target.display)) {
                             tracked = new java.util.IdentityHashMap<>(tracked);
                             tracked.entrySet().removeIf(entry ->
                                     HomeTransitionMagnification.owns(entry.getKey(), target.display));
@@ -1555,13 +1567,112 @@ public class HostEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /** True if this container or any ancestor has the given windowing mode. */
+    private static boolean hasAncestorMode(Object container, Object display, int mode) {
+        for (Object node = container; node != null && node != display;
+                node = XposedHelpers.callMethod(node, "getParent")) {
+            if (Integer.valueOf(mode).equals(
+                    XposedHelpers.callMethod(node, "getWindowingMode")))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Home ActivityRecordInputSink surfaces the tracked map never saw:
+     * the side magnification guard skips applyMagnificationSpec for the
+     * whole side subtree, so its InputSink is never remembered, yet it
+     * can keep the small side scale (seen 0.1524) after the task returns
+     * to the main region. Only non-side sinks are reset; a retained side
+     * task keeps its geometry for re-entry.
+     */
+    /** Direct WindowContainer children, or empty when unreadable. */
+    private static java.util.List<Object> containerChildren(Object container) {
+        java.util.ArrayList<Object> children = new java.util.ArrayList<>();
+        try {
+            int count = (Integer) XposedHelpers.callMethod(container, "getChildCount");
+            for (int i = 0; i < count; i++) {
+                Object child = XposedHelpers.callMethod(container, "getChildAt", i);
+                if (child != null) children.add(child);
+            }
+            return children;
+        } catch (Throwable unavailable) {
+            children.clear();
+        }
+        try {
+            Object field = XposedHelpers.getObjectField(container, "mChildren");
+            if (field instanceof java.util.List)
+                for (Object child : (java.util.List<?>) field)
+                    if (child != null) children.add(child);
+        } catch (Throwable unavailable) {
+            // Leaf or OEM-renamed field: no children to walk.
+        }
+        return children;
+    }
+
+    private static int restoreExitedInputSinksLocked(ZoomTarget target,
+            Object transaction, java.util.Set<Object> done) {
+        int[] homed = {0};
+        Consumer<Object> visit = container -> {
+            try {
+                if (!"ActivityRecordInputSink".equals(
+                        container.getClass().getSimpleName())) return;
+                if (XposedHelpers.callMethod(container, "getDisplayContent")
+                        != target.display
+                        || hasAncestorMode(container, target.display, 6)
+                        // OEM freeform (mode 5) owns its InputSink scale.
+                        || hasAncestorMode(container, target.display, 5)) return;
+                Object surface = XposedHelpers.getObjectField(
+                        container, "mSurfaceControl");
+                if (surface == null || done.contains(surface)
+                        || !Boolean.TRUE.equals(
+                                XposedHelpers.callMethod(surface, "isValid")))
+                    return;
+                Object position = XposedHelpers.getObjectField(
+                        container, "mLastSurfacePosition");
+                XposedHelpers.callMethod(transaction, "setMatrix",
+                        surface, 1f, 0f, 0f, 1f);
+                if (position != null)
+                    XposedHelpers.callMethod(transaction, "setPosition", surface,
+                            (float) XposedHelpers.getIntField(position, "x"),
+                            (float) XposedHelpers.getIntField(position, "y"));
+                try {
+                    XposedHelpers.setObjectField(container,
+                            "mLastMagnificationSpec", null);
+                } catch (Throwable ignored) {}
+                done.add(surface);
+                homed[0]++;
+            } catch (Throwable error) {
+                log("exit InputSink restoration skipped: " + error);
+            }
+        };
+        // v1.0.62: DisplayContent/WindowContainer has no
+        // forAllChildren(Consumer, boolean) on this ROM; that call
+        // died on NoSuchMethod and homed nothing (inputSinkHomed=0).
+        // Walk the container tree ourselves: getChildCount/getChildAt
+        // first, mChildren list as fallback.
+        int[] visited = {0};
+        try {
+            visited[0] = MiStepContainerWalk.walk(target.display,
+                    HostEntry::containerChildren, visit, 8192);
+        } catch (Throwable unavailable) {
+            log("exit InputSink scan unavailable: " + unavailable);
+        }
+        if (visited[0] > 0)
+            log("exit InputSink scan visited=" + visited[0]
+                    + " homed=" + homed[0]);
+        return homed[0];
+    }
+
     private static int restoreExitedMagnificationLocked(ZoomTarget target) {
         if (target == null || target != sZoomTarget || target.display != sDisplayContent
                 || sZoomed || !Thread.holdsLock(target.globalLock)) return 0;
-        int restored = 0;
+        int restored = 0, skippedSide = 0, inputSinks = 0;
         try {
             if (XposedHelpers.getObjectField(target.display, "mMagnificationSpec") != null) return 0;
             Object transaction = XposedHelpers.callMethod(target.display, "getPendingTransaction");
+            java.util.Set<Object> done = java.util.Collections.newSetFromMap(
+                    new java.util.IdentityHashMap<>());
             java.util.Iterator<java.util.Map.Entry<Object, Object>> entries =
                     sMagnifiedSurfaces.entrySet().iterator();
             while (entries.hasNext()) {
@@ -1574,8 +1685,17 @@ public class HostEntry implements IXposedHookLoadPackage {
                         entries.remove();
                         continue;
                     }
-                    if (XposedHelpers.getObjectField(container, "mLastMagnificationSpec") != null)
+                    if (hasAncestorMode(container, target.display, 6)) {
+                        // Retained side subtree: the exit layer sweep owns
+                        // hiding it. Identity+position here (after that
+                        // sweep) can resurrect the square cell rectangle;
+                        // magnification replay on re-entry also skips
+                        // mode 6 (MiStepMagnificationTree), and the host
+                        // re-applies side geometry itself. Keep the record
+                        // so a later return to main still homes it below.
+                        skippedSide++;
                         continue;
+                    }
                     if (Integer.valueOf(5).equals(XposedHelpers.callMethod(container,
                                     "getWindowingMode"))
                             && XposedHelpers.callMethod(container, "asTask") != null) {
@@ -1585,20 +1705,37 @@ public class HostEntry implements IXposedHookLoadPackage {
                         entries.remove();
                         continue;
                     }
+                    // A stale mLastMagnificationSpec no longer blocks homing:
+                    // the side clear guard can leave it set after the task
+                    // returns to main, which kept e.g. InputSink at its
+                    // small side scale forever. Display spec is null above,
+                    // so identity+last position is the correct exit state.
                     Object position = XposedHelpers.getObjectField(container, "mLastSurfacePosition");
                     XposedHelpers.callMethod(transaction, "setMatrix", surface, 1f, 0f, 0f, 1f);
-                    XposedHelpers.callMethod(transaction, "setPosition", surface,
-                            (float) XposedHelpers.getIntField(position, "x"),
-                            (float) XposedHelpers.getIntField(position, "y"));
+                    if (position != null)
+                        XposedHelpers.callMethod(transaction, "setPosition", surface,
+                                (float) XposedHelpers.getIntField(position, "x"),
+                                (float) XposedHelpers.getIntField(position, "y"));
+                    try {
+                        XposedHelpers.setObjectField(container,
+                                "mLastMagnificationSpec", null);
+                    } catch (Throwable ignored) {}
+                    done.add(surface);
+                    if ("ActivityRecordInputSink".equals(
+                            container.getClass().getSimpleName())) inputSinks++;
                     restored++;
                 } catch (Throwable error) {
                     entries.remove();
                     log("exit surface restoration skipped: " + error);
                 }
             }
-            if (restored > 0) {
-                XposedHelpers.callMethod(transaction, "apply");
-                log("exit magnification surfaces restored=" + restored);
+            inputSinks += restoreExitedInputSinksLocked(target, transaction, done);
+            if (restored > 0 || inputSinks > 0 || skippedSide > 0) {
+                if (restored > 0 || inputSinks > 0)
+                    XposedHelpers.callMethod(transaction, "apply");
+                log("exit magnification surfaces restored=" + restored
+                        + " skippedSide=" + skippedSide
+                        + " inputSinkHomed=" + inputSinks);
             }
         } catch (Throwable error) {
             log("exit magnification reconciliation unavailable: " + error);
@@ -4254,6 +4391,57 @@ public class HostEntry implements IXposedHookLoadPackage {
         }
     }
 
+    /**
+     * Silent QS tile add/remove from inside SystemUI: HyperOS control
+     * center (like AOSP) persists its tile list in the secure setting
+     * sysui_qs_tiles, so editing that list adds the small one-foot
+     * tile with no confirmation dialog or size picker. Never invent
+     * a list when the setting is empty (that would wipe the system
+     * defaults); fall back to the SystemUI default-tiles resource.
+     */
+    private boolean applyTileList(android.content.Context context, boolean enabled) {
+        try {
+            android.content.ContentResolver resolver = context.getContentResolver();
+            String current = android.provider.Settings.Secure.getString(
+                    resolver, "sysui_qs_tiles");
+            if ((current == null || current.trim().isEmpty()) && enabled) {
+                current = defaultTileSpecs(context);
+            }
+            if (current == null || current.trim().isEmpty()) return !enabled;
+            String updated = QuickOpen.tileListWith(current, enabled);
+            if (updated == null) return false;
+            if (!updated.equals(current)
+                    && !android.provider.Settings.Secure.putString(
+                            resolver, "sysui_qs_tiles", updated)) {
+                return false;
+            }
+            String readBack = android.provider.Settings.Secure.getString(
+                    resolver, "sysui_qs_tiles");
+            boolean present = readBack != null
+                    && readBack.contains("WorkspaceTileService");
+            return present == enabled;
+        } catch (Throwable t) {
+            log("tile-silent failed: " + t);
+            return false;
+        }
+    }
+
+    private String defaultTileSpecs(android.content.Context context) {
+        String[] names = {"quick_settings_tiles_default", "qs_tiles_default",
+                "control_center_tiles_default"};
+        for (String name : names) {
+            try {
+                int id = context.getResources().getIdentifier(
+                        name, "string", "com.android.systemui");
+                if (id != 0) {
+                    String value = context.getResources().getString(id);
+                    if (value != null && !value.trim().isEmpty()) return value;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
     /** v0.7.0：角部热区 + 广播触发；首次触发再启动宿主，之后切换显示。 */
     private void installTriggers() {
         final Runnable toggle = new Runnable() {
@@ -4269,6 +4457,45 @@ public class HostEntry implements IXposedHookLoadPackage {
             }
         };
         HotZoneGesture.install(sContext, toggle);
+        try {
+            // Quick-open (QS tile / desktop shortcut, v1.0.66): the module
+            // app broadcasts under a signature-only permission, so no other
+            // app can forge it. Reuses the gesture trigger; already in the
+            // workspace is a no-op, never a toggle-off.
+            android.content.BroadcastReceiver quickOpen = new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context,
+                        android.content.Intent intent) {
+                    if (!QuickOpen.shouldTrigger(MiStepHost.hostSceneActive())) {
+                        log("quick-open ignored: workspace already active");
+                        return;
+                    }
+                    log("quick-open -> open");
+                    toggle.run();
+                }
+            };
+            android.content.IntentFilter quickFilter =
+                    new android.content.IntentFilter(QuickOpen.ACTION_OPEN);
+            quickFilter.addAction(QuickOpen.ACTION_TILE_SET);
+            sContext.registerReceiver(new android.content.BroadcastReceiver() {
+                @Override public void onReceive(android.content.Context context,
+                        android.content.Intent intent) {
+                    if (QuickOpen.ACTION_TILE_SET.equals(intent.getAction())) {
+                        boolean enabled = intent.getBooleanExtra(
+                                QuickOpen.EXTRA_TILE_ENABLED, false);
+                        boolean ok = applyTileList(context, enabled);
+                        log("tile-silent " + (enabled ? "add" : "remove")
+                                + (ok ? " ok" : " FAILED"));
+                        setResultCode(ok ? 1 : 0);
+                        return;
+                    }
+                    quickOpen.onReceive(context, intent);
+                }
+            }, quickFilter, QuickOpen.PERMISSION, null,
+                    android.content.Context.RECEIVER_EXPORTED);
+            log("quick-open trigger armed");
+        } catch (Throwable t) {
+            log("quick-open trigger failed: " + t);
+        }
         try {
             android.content.BroadcastReceiver receiver = new android.content.BroadcastReceiver() {
                 @Override

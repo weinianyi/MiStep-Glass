@@ -1,8 +1,5 @@
 package com.jiusis.mistep;
 
-import android.animation.Animator;
-import android.animation.AnimatorListenerAdapter;
-import android.animation.ValueAnimator;
 import android.view.View;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -38,7 +35,7 @@ final class MiStepCellMotion {
     private final Consumer<String> log;
     private final AtomicBoolean finished = new AtomicBoolean();
     private final View.OnAttachStateChangeListener detachListener;
-    private ValueAnimator animation;
+    private VsyncAnim.Handle animation;
     private boolean ending;
 
     MiStepCellMotion(View root, List<Move> moves, Runnable layout, Runnable complete, Consumer<String> log) {
@@ -55,17 +52,12 @@ final class MiStepCellMotion {
             if (ending || finished.get()) return;
             try {
                 if (!frame(0f)) return;
-                ValueAnimator animator = ValueAnimator.ofFloat(0f, 1f);
-                animation = animator;
-                animator.setDuration(240L);
-                animator.setInterpolator(new android.view.animation.PathInterpolator(.22f, .7f, .12f, 1f));
-                animator.addUpdateListener(value -> {
-                    if (animation == animator) frame((Float) value.getAnimatedValue());
-                });
-                animator.addListener(new AnimatorListenerAdapter() {
-                    @Override public void onAnimationEnd(Animator value) { end(); }
-                });
-                animator.start();
+                VsyncAnim.Handle[] holder = new VsyncAnim.Handle[1];
+                holder[0] = VsyncAnim.start("cell-motion", LiveSwapGeometry.ANIM_MS,
+                        fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                        fraction -> { if (animation == holder[0]) frame(fraction); },
+                        () -> { frame(1f); end(); }, log);
+                animation = holder[0];
             } catch (Throwable error) { log.accept("cell motion start failed: " + error); end(); }
         });
     }
@@ -88,7 +80,7 @@ final class MiStepCellMotion {
     private void end() {
         if (ending || finished.get()) return;
         ending = true;
-        ValueAnimator previous = animation; animation = null;
+        VsyncAnim.Handle previous = animation; animation = null;
         if (previous != null) previous.cancel();
         try {
             // applyRect uses View.setX/setY, which write these same translation fields.

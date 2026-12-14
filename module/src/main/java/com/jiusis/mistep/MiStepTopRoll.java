@@ -1,6 +1,5 @@
 package com.jiusis.mistep;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
@@ -11,7 +10,7 @@ final class MiStepTopRoll extends View {
     private final TopRollMotion motion=new TopRollMotion();
     private final Consumer<Boolean> settled;
     private final Consumer<TopRollMotion.Frame> render;
-    private ValueAnimator animator;
+    private VsyncAnim.Handle animator;
     private boolean dragging,target;
 
     MiStepTopRoll(Context context,Consumer<Boolean> settled,Consumer<TopRollMotion.Frame> render) {
@@ -23,7 +22,7 @@ final class MiStepTopRoll extends View {
     private void frame() {render.accept(TopRollMotion.frame(motion.phase,getHeight()));}
     void renderFrame() {frame();}
     private void stopAnimator() {
-        if(animator!=null) {ValueAnimator old=animator;animator=null;old.cancel();}
+        if(animator!=null) {VsyncAnim.Handle old=animator;animator=null;old.cancel();}
     }
     void reset(boolean task) {
         stopAnimator();dragging=false;target=task;motion.reset(task);frame();
@@ -51,20 +50,19 @@ final class MiStepTopRoll extends View {
     private void animateTo(int quarter, Runnable onSettled) {
         stopAnimator();target=TopRollMotion.taskFace(quarter);
         float remaining=Math.abs(motion.phase-quarter);
-        ValueAnimator next=ValueAnimator.ofFloat(motion.phase,quarter);
-        animator=next;
-        next.setDuration(Math.max(120,Math.min(320,Math.round(300*remaining))));
-        next.setInterpolator(new android.view.animation.PathInterpolator(0.22f,0.61f,0.21f,1f));
-        next.addUpdateListener(value->{motion.phase=(float)value.getAnimatedValue();frame();});
-        next.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator animation) {
-                if(animator!=animation)return;
-                animator=null;motion.reset(target);frame();
-                if (onSettled != null) onSettled.run();
-                else settled.accept(target);
-            }
-        });
-        next.start();
+        final float fromPhase=motion.phase;
+        VsyncAnim.Handle[] holder=new VsyncAnim.Handle[1];
+        holder[0]=VsyncAnim.start("top-roll",
+                Math.max(120,Math.round(LiveSwapGeometry.ANIM_MS*remaining)),
+                fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                fraction->{motion.phase=fromPhase+(quarter-fromPhase)*fraction;frame();},
+                ()->{
+                    if(animator!=holder[0])return;
+                    animator=null;motion.reset(target);frame();
+                    if (onSettled != null) onSettled.run();
+                    else settled.accept(target);
+                }, null);
+        animator=holder[0];
     }
     @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
         super.onSizeChanged(w,h,oldW,oldH);frame();

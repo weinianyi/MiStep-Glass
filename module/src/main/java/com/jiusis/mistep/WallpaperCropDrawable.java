@@ -37,8 +37,14 @@ final class WallpaperCropDrawable extends Drawable {
 
     /** Rounded hole: glass fills the main window's clipped corners. */
     void setMainHole(RectF hole, float radius) {
+        // v1.0.45: identical hole must not invalidate (fade frames
+        // re-asserted it every frame, redrawing the wallpaper bitmap).
+        float r = Math.max(0f, radius);
+        if (hole == null ? mainHole == null
+                : mainHole != null && mainHole.equals(hole) && mainHoleRadius == r)
+            return;
         mainHole = hole == null ? null : new RectF(hole);
-        mainHoleRadius = Math.max(0f, radius);
+        mainHoleRadius = r;
         invalidateSelf();
     }
 
@@ -119,6 +125,7 @@ final class WallpaperCropDrawable extends Drawable {
 
     @Override // android.graphics.drawable.Drawable
     public void setAlpha(int i) {
+        if (this.bitmapPaint.getAlpha() == i) return;
         this.bitmapPaint.setAlpha(i);
         this.tintPaint.setAlpha(Math.round(((this.tint >>> 24) * i) / 255.0f));
         invalidateSelf();

@@ -23,6 +23,9 @@ import android.os.SystemClock;
 import android.os.UserHandle;
 import android.os.UserManager;
 import android.hardware.display.DisplayManager;
+import android.media.session.MediaController;
+import android.media.session.MediaSessionManager;
+import android.media.session.PlaybackState;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -93,6 +96,27 @@ public final class MiStepHost {
     private float sideCompactionProgress;
     private Object sideViewport;
     private final Rect sideViewportCrop = new Rect();
+    // Exit ghost: exact surfaces swept on exit, retained so delayed
+    // re-sweeps re-hide and log parent/backing/stroke/viewport even
+    // after slot fields clear or backing/stroke are destroyed
+    // (previously delayed logs silently lacked them). v1.0.62: each
+    // row binds its taskId/token; releasing that task removes its
+    // task-bound rows (failure restores them) so a desktop launch
+    // inside the 700ms..20s sweep window no longer opens black.
+    private final java.util.ArrayList<MiStepExitSweep.Row> exitSweepSnapshot =
+            new java.util.ArrayList<>();
+    private long exitSweepEpoch = -1;
+    // Serial retained/native-fullscreen releases: transferBusy queues
+    // instead of dropping (v1.0.62).
+    private final MiStepExitSweep.ReleaseQueue<Slot> pendingRetainedReleases =
+            new MiStepExitSweep.ReleaseQueue<>();
+    private MiStepExitSweep.ReleaseQueue.Entry<Slot> retainedReleaseInFlight;
+    private boolean retainedReleaseDrainScheduled;
+    private Slot pendingTopReleaseSlot;
+    private int pendingTopReleaseTaskId = -1;
+    private Object pendingTopReleaseToken;
+    private int pendingTopReleaseAttempts;
+    private boolean pendingTopReleaseScheduled;
     private FrameLayout sideInputViewport;
 
     private volatile MiStepLayout layout;
@@ -132,6 +156,11 @@ public final class MiStepHost {
     private View globalBacking;
     /** Bottom floating toolbar pill (phone render). */
     private FrameLayout toolbarPill;
+    // v1.0.52: toolbar pill fade factor, same 280ms settle rhythm
+    // as the swap end fade; layout/workspace alpha writes multiply
+    // by it so the pill never pops back mid-swap.
+    private float toolbarPillFade = 1f;
+    private VsyncAnim.Handle toolbarPillAnimator;
     /** v1.0.30 pill touch-extension tap candidate (outside visual pill). */
     private boolean pillTapArmed;
     private float pillTapDownX, pillTapDownY;
@@ -146,6 +175,14 @@ public final class MiStepHost {
     private View mainGapBacking;
     private Bitmap wallpaperBackdrop;
     private boolean wallpaperBackdropRequested;
+    // A1 dirty check for applyWallpaperBackdrops: identity refs for the
+    // two critical inputs plus a hash of every other input it reads.
+    // Steady heartbeat passes skip the full drawable rebuild; any
+    // wallpaper/geometry/alpha/scene change misses and rebuilds.
+    private Bitmap wallpaperBackdropAppliedBitmap;
+    private MiStepLayout wallpaperBackdropAppliedLayout;
+    private long wallpaperBackdropAppliedKey;
+    private boolean wallpaperBackdropApplied;
     private BroadcastReceiver wallpaperReceiver;
     private BroadcastReceiver desktopIconReceiver;
     private BroadcastReceiver liveZoomReceiver;
@@ -236,6 +273,33 @@ public final class MiStepHost {
     private Object closeBadgeToken;
     private boolean closeBadgeClosing;
     private final Runnable closeBadgeTimeout = this::onCloseBadgeTimeout;
+    // v1.0.39 still (静止): long-press dual badges (left ❚❚/▶, right ✕).
+    // State follows the task token, never the cell, so side<->top drag
+    // swaps, top face flips and left/right layout swaps keep it.
+    private FrameLayout stillBadgeRoot;
+    private View stillBadgeView;
+    private final java.util.Map<Object, StillRecord> stillByToken =
+            new java.util.HashMap<>();
+    private Slot stillVisualSlot;
+    private Object stillVisualToken;
+
+    private static final class StillRecord {
+        final int taskId;
+        final String pkg;
+        final String label;
+        boolean wasPlaying;
+        boolean pausedByUs;
+        boolean transferring;
+        boolean hiddenApplied;
+        int uid;
+        boolean audioMuteRequested;
+        int audioRoute = -1;
+        Bitmap snapshot;
+        android.graphics.drawable.Drawable drawable;
+        StillRecord(int taskId, String pkg, String label) {
+            this.taskId = taskId; this.pkg = pkg; this.label = label;
+        }
+    }
     // v1.0.31 long-press drag swap: long-press still pops the close badge;
     // moving past the threshold after the long press starts a drag with a
     // following ghost + drop-target highlight. Release swaps with the
@@ -321,6 +385,10 @@ public final class MiStepHost {
         int cellBackgroundWidth;
         int cellBackgroundHeight;
         int cellBackgroundColor;
+        // A2: last obscured-touch-region applied to view, for dedupe.
+        View touchRegionView;
+        long touchRegionKey;
+        long touchRegionAppliedAt;
         boolean scaleOnLeash;
         int scaleTaskId = Integer.MIN_VALUE;
         float scaleApplied = -1f;
@@ -341,8 +409,11 @@ public final class MiStepHost {
         int removalCheckTask = -1;
         volatile boolean parked;
         volatile boolean frozen;
+        // v1.0.39 still: snapshot cover + hidden task; mirrors stillByToken.
+        volatile boolean still;
         volatile boolean closing;
         volatile boolean nativeReleasePending;
+        String lastTopActivity;
         // fullscreen-only 应用的 mirror 承载：任务仍是满屏前台，画面被移出屏幕，
         // 副本镜像显示在格子里；点击格子把原任务移回主区。
         int carrierTaskId = -1;
@@ -546,6 +617,39 @@ public final class MiStepHost {
             release(backing);
             release(hint);
         }
+        /**
+         * v1.0.52: settle redraw fades in slowly instead of popping
+         * in one frame after the swap (collective flash; a still
+         * cell's snapshot hint placeholder-fades the same way while
+         * its live surface stays hidden). Only the last owner's
+         * release fades; nested holds restore instantly as before.
+         */
+        void fadeRestore() {
+            if (restored) return;
+            restored = true;
+            java.util.List<Object[]> targets = new java.util.ArrayList<>();
+            for (View view : new View[]{backing, hint}) {
+                if (view == null) continue;
+                AlphaHold hold = held.get(view);
+                if (hold == null) continue;
+                if (--hold.count == 0) {
+                    held.remove(view);
+                    targets.add(new Object[]{view, hold.alpha});
+                }
+            }
+            if (targets.isEmpty()) return;
+            for (Object[] target : targets) ((View) target[0]).setAlpha(0f);
+            VsyncAnim.start("swap-settle-fade", LiveSwapGeometry.ANIM_MS, null,
+                    fraction -> {
+                        float alpha = LiveSwapGeometry.settleFadeAlpha(fraction);
+                        for (Object[] target : targets)
+                            ((View) target[0]).setAlpha((Float) target[1] * alpha);
+                    },
+                    () -> {
+                        for (Object[] target : targets)
+                            ((View) target[0]).setAlpha((Float) target[1]);
+                    }, MiStepHost::log);
+        }
     }
 
     private static final class LiveTask {
@@ -590,6 +694,7 @@ public final class MiStepHost {
         for (int i = 0; i < SLOT_COUNT; i++) {
             slots[i] = new Slot(i);
         }
+        reconcileStillMuted("host-start");
         workspaceSettings = new WorkspaceSettingsClient(this.ctx, main, options -> {
             workspaceOptions = options;
             if (topBar != null) topBar.applyOptions(options);
@@ -1257,11 +1362,26 @@ public final class MiStepHost {
     static boolean promoteForNotification(String pkg, int userId, Runnable dispatch) {
         MiStepHost h = sInstance;
         if (h == null || dispatch == null || pkg == null || Looper.myLooper() != h.main.getLooper()
-                || h.scene != ACTIVE || !h.screenOn || h.keyguardLocked
+                || !h.screenOn || h.keyguardLocked
                 || !h.supportsTaskUser(userId) || h.promotion != null || h.transferBusy) return false;
+        if (h.scene == SUSPENDED && h.retainedOnExit) {
+            // Notification into a retained (hidden) task: release it to
+            // fullscreen first, then let the original dispatch land.
+            for (Slot slot : h.slots) {
+                if (slot.index > SLOT_MAIN && slot.occupied && !slot.parked
+                        && pkg.equals(slot.pkg)) {
+                    log("notification releases retained task=" + slot.taskId + " package=" + pkg);
+                    h.releaseRetainedTaskToMain(slot, true);
+                    h.main.postDelayed(dispatch, 400L);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (h.scene != ACTIVE) return false;
         Slot match = null;
         for (Slot slot : h.slots) {
-            if (slot.index <= SLOT_MAIN || slot.index >= h.CELL_SLOT_COUNT || !slot.occupied || slot.parked || slot.frozen
+            if (slot.index <= SLOT_MAIN || (slot.index >= h.CELL_SLOT_COUNT && slot.index != SLOT_TOP) || !slot.occupied || slot.parked || slot.frozen
                     || slot.carrier || slot.windowMode != 6 || !pkg.equals(slot.pkg)
                     || !h.mayWriteSideSurface(slot)
                     || !h.controllerOwns(slot, slot.taskId, slot.taskToken)) continue;
@@ -1274,6 +1394,12 @@ public final class MiStepHost {
             match = slot;
         }
         if (match == null) return false;
+        if (match.index == SLOT_TOP) {
+            log("notification releases top task=" + match.taskId + " package=" + pkg);
+            h.swapWithMain(match.index);
+            h.main.postDelayed(dispatch, 400L);
+            return true;
+        }
         h.swapWithMain(match.index);
         Promotion ticket = h.promotion;
         if (ticket == null || ticket.cancelled || ticket.slot != match) return false;
@@ -1732,7 +1858,7 @@ public final class MiStepHost {
                 box.setBackgroundColor(HyperOsStyle.page(ctx));
             }
             TextView hint = new TextView(ctx);
-            hint.setText(pkg + " 在 " + slotIndex + " 号窗口\n点按返回主区");
+            hint.setText(displayLabel(pkg) + " 在 " + slotIndex + " 号窗口\n点按返回主区");
             hint.setTextColor(HyperOsStyle.textPrimary(ctx));
             hint.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 15f);
             hint.setTypeface(android.graphics.Typeface.create(
@@ -1976,7 +2102,7 @@ public final class MiStepHost {
         try {
             ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
             anim.setDuration(durationMs);
-            anim.setInterpolator(new PathInterpolator(0.22f, 0.61f, 0.21f, 1f));
+            anim.setInterpolator(fraction -> (float) LiveSwapGeometry.slideEasing(fraction));
             anim.addUpdateListener(a -> {
                 float f = (float) a.getAnimatedValue();
                 applyLeashTransform(leash, endX * f, endY * f,
@@ -2049,7 +2175,7 @@ public final class MiStepHost {
         try {
             ValueAnimator anim = ValueAnimator.ofFloat(0f, 1f);
             anim.setDuration(SwapPreview.DURATION_MS);
-            anim.setInterpolator(new PathInterpolator(0.22f, 0.61f, 0.21f, 1f));
+            anim.setInterpolator(new PathInterpolator(0.33f, 0f, 0.2f, 1f));
             anim.addUpdateListener(a -> {
                 float f = (float) a.getAnimatedValue();
                 applyLeashTransform(leash, endX * f, endY * f,
@@ -2227,6 +2353,18 @@ public final class MiStepHost {
             }
         }
         if (sideArmed || sideCaptured || isSideMotionRunning()) finishSideScroll();
+        // v1.0.40: exit keeps still. Unhiding here made Douyin burst
+        // into sound on the exit tap and autoplay on re-entry. Retained
+        // bindings stay hidden in place; the park path keeps the task
+        // hidden in the background and re-adopts it still (see
+        // fullscreenExitTransaction / adoptExisting). Only an explicit
+        // tap, resume badge, or desktop launch resumes a still task.
+        // v1.0.52: renew the ban lease as exit begins so it never
+        // lapses between exit fade and the exited heartbeat.
+        suppressAllStill("workspace-exit");
+        // v1.0.59: exit clears non-still residue; still uids stay
+        // banned under lease renewal, owned set protects them.
+        reconcileStillMuted("workspace-exit");
         final boolean keepBoundTasks = ("exit".equals(reason) || "homekey".equals(reason))
                 && canRetainBoundTasks();
         retainedExitSourceEpoch = keepBoundTasks ? sceneEpoch : -1;
@@ -2259,12 +2397,227 @@ public final class MiStepHost {
         };
         if (screenOn) playWorkspaceFade(false, exitAnimation, returnTasks);
         else {
-            android.animation.ValueAnimator previous = workspaceAnimator;
+            VsyncAnim.Handle previous = workspaceAnimator;
             workspaceAnimator = null;
             if (previous != null) previous.cancel();
+            fadePlan = null; fadeViewport = null;
             setWorkspaceAlpha(0f);
             returnTasks.run();
         }
+    }
+
+    /**
+     * v1.0.56 exit ghost, second pass: v1.0.55 hid cell backing/stroke
+     * inside the fade transaction, but the ghost rectangles survived on
+     * device. Two holes: (a) one invalid surface in the fade plan threw
+     * before apply(), so the whole final-hide transaction was dropped;
+     * (b) ungated ensureCellBackground callers (wallpaper callback,
+     * updateHint, applyRect) could recreate+show a backing at alpha 1
+     * after the fade, under a parent the fade no longer owned.
+     * This sweep enumerates EVERY layer we own, hides each in its own
+     * guarded write, destroys the backing/stroke buffer layers outright
+     * (entry prearm recreates them), and logs per-layer evidence.
+     */
+    /**
+     * Current exit-owned layers, nulls kept so evidence names absences.
+     * Task-bound rows bind slot taskId/token; backing/stroke/viewport/
+     * mirror are workspace-owned (taskId -1) and always swept.
+     */
+    private java.util.ArrayList<MiStepExitSweep.Row> collectExitSweepLayers() {
+        java.util.ArrayList<MiStepExitSweep.Row> layers = new java.util.ArrayList<>();
+        for (Slot slot : slots) {
+            if (slot == null || slot.index <= SLOT_MAIN) continue;
+            layers.add(new MiStepExitSweep.Row(slot.index, "parent",
+                    slot.controller == null ? null
+                            : getSurfaceField(slot.controller, "mSurfaceControl"),
+                    slot.taskId, slot.taskToken));
+            // v1.0.58: leash was never swept; WMS can reparent/show it
+            // independently of the parent on retained exit.
+            layers.add(new MiStepExitSweep.Row(slot.index, "leash",
+                    slot.controller == null ? null
+                            : getSurfaceField(slot.controller, "mTaskLeash"),
+                    slot.taskId, slot.taskToken));
+            layers.add(new MiStepExitSweep.Row(slot.index, "backing",
+                    slot.cellBackground, -1, null));
+            layers.add(new MiStepExitSweep.Row(slot.index, "stroke",
+                    slot.topStroke, -1, null));
+            // v1.0.61: carrier leash was never swept; a missed restore
+            // leaves the main task as a cell-sized rectangle on desktop.
+            layers.add(new MiStepExitSweep.Row(slot.index, "carrier",
+                    slot.carrierLeash, slot.carrierTaskId, null));
+        }
+        if (promotion != null && promotion.liveBackdrop != null)
+            layers.add(new MiStepExitSweep.Row(-1, "liveBackdrop",
+                    promotion.liveBackdrop.surface, -1, null));
+        layers.add(new MiStepExitSweep.Row(-1, "viewport", sideViewport, -1, null));
+        layers.add(new MiStepExitSweep.Row(-1, "mirror", mirrorLayerSurface(), -1, null));
+        return layers;
+    }
+
+    /** True while this row still names the slot's current task. */
+    private boolean exitSweepRowBound(MiStepExitSweep.Row row) {
+        if (!MiStepExitSweep.taskBound(row.name)) return true;
+        Slot slot = row.slot > SLOT_MAIN && row.slot < slots.length ? slots[row.slot] : null;
+        if (slot == null || slot.index != row.slot) return false;
+        // A queued/in-flight native-fullscreen release means the task
+        // is already the desktop's visible app; hiding it is the
+        // v1.0.61 black-screen bug even before handoff completes.
+        if (pendingRetainedReleases.containsNative(row.slot, row.taskId, row.token)
+                || (retainedReleaseInFlight != null
+                        && retainedReleaseInFlight.nativeFullscreen
+                        && retainedReleaseInFlight.slotIndex == row.slot
+                        && retainedReleaseInFlight.taskId == row.taskId
+                        && retainedReleaseInFlight.token.equals(row.token)))
+            return false;
+        Object controllerToken = null;
+        boolean controllerKnown = false;
+        if (slot.controller != null) {
+            try {
+                controllerToken = XposedHelpers.getObjectField(
+                        slot.controller, "mTaskToken");
+                controllerKnown = true;
+            } catch (Throwable unavailable) {
+                // Unreadable controller: keep ghost protection (bound).
+            }
+        }
+        return MiStepExitSweep.stillBound(row, slot.occupied, slot.parked, slot.carrier,
+                slot.taskId, slot.carrierTaskId, slot.taskToken,
+                controllerToken, controllerKnown);
+    }
+
+    /** Remove one released task's sweep rows; caller restores on failure. */
+    private java.util.List<MiStepExitSweep.Row> removeExitSweepRows(
+            Slot slot, int taskId, Object token) {
+        java.util.List<MiStepExitSweep.Row> removed = MiStepExitSweep.removeForRelease(
+                exitSweepSnapshot, slot == null ? -1 : slot.index, taskId, token);
+        if (!removed.isEmpty())
+            log("exit sweep rows removed for release slot=" + slot.index
+                    + " task=" + taskId + " rows=" + removed.size());
+        return removed;
+    }
+
+    private void restoreExitSweepRows(java.util.List<MiStepExitSweep.Row> removed,
+            long sweepEpoch, String why) {
+        if (removed == null || removed.isEmpty()) return;
+        // A newer exit/resume owns the snapshot now; stale rows of the
+        // old exit must not leak into it.
+        if (sweepEpoch != exitSweepEpoch) return;
+        int restored = MiStepExitSweep.restore(exitSweepSnapshot, removed);
+        if (restored > 0)
+            log("exit sweep rows restored rows=" + restored + " why=" + why);
+    }
+
+    private void hideAllWorkspaceLayers(String where) {
+        StringBuilder evidence = new StringBuilder();
+        boolean delayed = where.startsWith("delayed");
+        java.util.ArrayList<MiStepExitSweep.Row> layers;
+        if (!delayed) {
+            exitSweepSnapshot.clear();
+            exitSweepSnapshot.addAll(collectExitSweepLayers());
+            exitSweepEpoch = sceneEpoch;
+            layers = exitSweepSnapshot;
+        } else {
+            // Re-hide the exact exit surfaces (backing/stroke may now
+            // be destroyed -> invalid evidence; parent may be detached
+            // from its controller), plus any live layer recreated since
+            // the exit sweep (resurrected backing/viewport) as *-live.
+            // v1.0.62: a task-bound live row is only re-added while
+            // that exact task is still bound and not mid-release;
+            // otherwise the stale controller leash of a released task
+            // would be re-hidden here (the black-screen bug).
+            layers = new java.util.ArrayList<>(exitSweepSnapshot);
+            for (MiStepExitSweep.Row live : collectExitSweepLayers()) {
+                if (live.surface == null) continue;
+                boolean known = false;
+                for (MiStepExitSweep.Row swept : exitSweepSnapshot)
+                    if (swept.surface == live.surface) { known = true; break; }
+                if (known) continue;
+                if (MiStepExitSweep.taskBound(live.name)) {
+                    Slot owner = live.slot > SLOT_MAIN && live.slot < slots.length
+                            ? slots[live.slot] : null;
+                    if (owner == null || owner.promoting || !exitSweepRowBound(live))
+                        continue;
+                }
+                layers.add(new MiStepExitSweep.Row(live.slot, live.name + "-live",
+                        live.surface, live.taskId, live.token));
+            }
+            if (layers.isEmpty()) layers = collectExitSweepLayers();
+        }
+        Object tx = null;
+        try {
+            tx = Class.forName("android.view.SurfaceControl$Transaction")
+                    .getDeclaredConstructor().newInstance();
+            for (MiStepExitSweep.Row layer : layers) {
+                String label = layer.slot >= 0
+                        ? layer.slot + ":" + layer.name : layer.name;
+                Object surface = layer.surface;
+                if (surface == null) {
+                    evidence.append(' ').append(label).append("=absent");
+                    continue;
+                }
+                if (!exitSweepRowBound(layer)) {
+                    evidence.append(' ').append(label).append("=released-skip");
+                    continue;
+                }
+                boolean valid = false;
+                try {
+                    valid = Boolean.TRUE.equals(
+                            XposedHelpers.callMethod(surface, "isValid"));
+                    if (valid) {
+                        XposedHelpers.callMethod(tx, "setAlpha", surface, 0f);
+                        XposedHelpers.callMethod(tx, "hide", surface);
+                    }
+                } catch (Throwable error) {
+                    evidence.append(' ').append(label).append("=err");
+                    continue;
+                }
+                evidence.append(' ').append(label)
+                        .append(valid ? "=hidden" : "=invalid");
+            }
+            for (Slot slot : slots) {
+                if (slot == null || slot.index <= SLOT_MAIN) continue;
+                if (slot.view != null) slot.view.setAlpha(0f);
+                if (slot.hint != null) slot.hint.setAlpha(0f);
+            }
+            XposedHelpers.callMethod(tx, "apply");
+        } catch (Throwable error) {
+            log("exit layer sweep failed where=" + where + ": " + error);
+        } finally { closeSurfaceObject(tx, "close"); }
+        // Destroy buffer layers so nothing can composite them later;
+        // prearmEntrySurfaces recreates backing+stroke before reveal.
+        for (Slot slot : slots)
+            if (slot != null && slot.index > SLOT_MAIN) removeCellBackground(slot);
+        for (View view : new View[]{globalBacking, topStripBacking, mainGapBacking,
+                topBar, tabletTools, topTaskPane, toolbarPill})
+            if (view != null) view.setAlpha(0f);
+        for (View frame : frameViews) if (frame != null) frame.setAlpha(0f);
+        for (View backing : sideBackingViews) if (backing != null) {
+            backing.setAlpha(0f); backing.setVisibility(View.GONE);
+        }
+        if (sideInputViewport != null) sideInputViewport.setVisibility(View.GONE);
+        // v1.0.61: root buffer itself was never swept; any child view
+        // missed above resurrects if root becomes visible again.
+        if (root != null) root.setAlpha(0f);
+        releaseWorkspaceBackdrop();
+        setMirrorLayerVisible(false);
+        hideCloseBadge(false);
+        releaseTransitionInputWindow();
+        log("exit layer sweep where=" + where + " scene=" + scene + evidence);
+    }
+
+    /** Late resurrection guard: re-sweep after return/park transactions settle. */
+    private void scheduleExitLayerSweep() {
+        // v1.0.58: one 700ms sweep missed late WMS reparent/show of
+        // retained leashes; re-sweep while still exited. Epoch pins the
+        // re-sweep to this exit so a stale timer can never hide layers
+        // of a later session.
+        final long epoch = sceneEpoch;
+        for (long delay : new long[]{700L, 1800L, 3500L, 8000L, 20000L})
+            main.postDelayed(() -> {
+                if (scene == SUSPENDED && sceneEpoch == epoch
+                        && exitSweepEpoch == epoch)
+                    hideAllWorkspaceLayers("delayed" + delay);
+            }, delay);
     }
 
     private boolean canRetainBoundTasks() {
@@ -2289,12 +2642,14 @@ public final class MiStepHost {
     private void finishRetainedSuspend(long epoch) {
         if (scene != SUSPENDING || sceneEpoch != epoch) return;
         retainedOnExit = true;
+        hideAllWorkspaceLayers("retained-suspend");
         releaseWorkspaceBackdrop();
         root.setVisibility(View.GONE);
         setMirrorLayerVisible(false);
         scene = SUSPENDED;
         publishDesktopSideTasks();
-        log("host hidden; live TaskView bindings retained: " + describeTasks());
+            log("host hidden; live TaskView bindings retained: " + describeTasks());
+            scheduleExitLayerSweep();
         releaseVisibleNativeRetainedTask();
         if (DeviceProfile.isTablet(ctx)) scheduleDisplayGeometryRefresh();
     }
@@ -2306,8 +2661,9 @@ public final class MiStepHost {
             try {
                 Object info = ShellCompat.currentTaskInfo(slot.controller, slot.taskId);
                 if (ordinaryRoot(info, 1) && XposedHelpers.getBooleanField(info, "isRunning")) {
+                    // v1.0.61: was return after first; other slots that
+                    // also went native-fullscreen stayed hidden-bound.
                     releaseRetainedTaskToMain(slot, true);
-                    return;
                 }
             } catch (Throwable unavailable) {
                 log("retained native launch check unavailable slot=" + slot.index + ": " + unavailable);
@@ -2399,12 +2755,14 @@ public final class MiStepHost {
 
     private void parkNext(int index) {
         if (index >= slots.length) {
+            hideAllWorkspaceLayers("park-complete");
             releaseWorkspaceBackdrop();
             root.setVisibility(View.GONE);
             setMirrorLayerVisible(false);
             scene = SUSPENDED;
             publishDesktopSideTasks();
             log("host suspended; all side tasks returned alive: " + describeTasks());
+            scheduleExitLayerSweep();
             if(DeviceProfile.isTablet(ctx))scheduleDisplayGeometryRefresh();
             return;
         }
@@ -2415,7 +2773,13 @@ public final class MiStepHost {
         }
         returnToSystem(slot, false, () -> {
             if(index==SLOT_TOP) {
-                topTaskState.sceneChanged();clearSlot(slot);topFace=false;
+                topTaskState.sceneChanged();
+                // A still top task keeps its parked identity so re-entry
+                // re-adopts it still and silent; clearing here would
+                // orphan a hidden task. Live top tasks clear as before.
+                if (!slot.still) clearSlot(slot);
+                else log("still top parked across exit task=" + slot.taskId);
+                topFace=false;
                 if(topRoll!=null)topRoll.reset(false);
                 if(topBar!=null && !layout.tabletLandscape) {topBar.setVisibility(View.VISIBLE);topBar.bringToFront();}
                 if(topTaskPane!=null)topTaskPane.setVisibility(View.INVISIBLE);
@@ -2436,7 +2800,14 @@ public final class MiStepHost {
         if (scene != SUSPENDED || !screenOn || root == null || !MiStepEntryGuard.canOpen(ctx)) return;
         landscapeSuspended = false;
         scene = RESUMING;
+        exitSweepSnapshot.clear();
+        exitSweepEpoch = -1;
         final long epoch = ++sceneEpoch;
+        // v1.0.52: ban+hide+pause still apps before anything can
+        // reveal them; lease kept refreshing while exited, this
+        // closes the re-entry revive window.
+        suppressAllStill("workspace-reentry-early");
+        scheduleAllStillSuppress("workspace-reentry-early");
         // Read the foreground before showing our overlay or reclaiming any saved task.
         // A desktop launch while suspended is the user's new main-task choice.
         if (!executeOnShell(() -> {
@@ -2527,8 +2898,11 @@ public final class MiStepHost {
         if (!MiStepEntryGuard.canOpen(ctx)) { scene = SUSPENDED; return; }
         if (DeviceProfile.isTablet(ctx)) refreshDisplayGeometry();
         consumePendingMainSide();
+        suppressAllStill("workspace-reentry-show");
         setWorkspaceAlpha(0f);
+        root.setAlpha(1f);
         root.setVisibility(View.VISIBLE);
+        if (sideInputViewport != null) sideInputViewport.setVisibility(View.VISIBLE);
         setMirrorLayerVisible(true);
         main.postDelayed(this::collapseStatusBarPanels, 220L);
         beginWorkspaceEntry(() -> {
@@ -2569,6 +2943,7 @@ public final class MiStepHost {
                                 hiddenRows.clear();
                                 break;
                             }
+                            if (slot.still) continue; // deliberately hidden, never repair
                             if (!presentsSlot(slot) || !cellPresentationVisible(slot)
                                     || slot.view == null || slot.view.getVisibility() != View.VISIBLE) continue;
                             Object leash = getSurfaceField(slot.controller, "mTaskLeash");
@@ -2647,6 +3022,13 @@ public final class MiStepHost {
         topBar.applyOptions(workspaceOptions);
         refreshQuickApps();
         reassertSideTaskViews(retained ? "resume retained bindings" : "resume complete");
+        sweepStillOrphans();
+        // v1.0.50: re-ban first, reconcile second; still state must
+        // read identically before and after exit/re-entry.
+        for (Slot slot : slots) if (slot != null && slot.still)
+            suppressStill(slot, "workspace-reentry-pre");
+        reconcileStillMuted("workspace-reentry");
+        scheduleAllStillSuppress("workspace-reentry");
         log((retained ? "host resumed with retained task bindings: "
                 : "host resumed from retained task identities: ") + describeTasks());
         finishPendingSuspend();
@@ -2666,6 +3048,7 @@ public final class MiStepHost {
         }
         Slot slot = slots[index];
         if (!slot.occupied || !slot.parked) { resumeNext(index + 1, epoch); return; }
+        if (slot.still) markStillTransferring(slot);
         LiveTask saved = new LiveTask(slot);
         adoptExisting(slot, saved, () -> resumeNext(index + 1, epoch), error -> {
             // External task removal is a real empty cell; a failed admission never launches it.
@@ -3295,7 +3678,12 @@ public final class MiStepHost {
                     XposedHelpers.callMethod(wct, "setForceTranslucent", task.token, true);
                     XposedHelpers.callMethod(wct, "setAlwaysOnTop", task.token, true);
                     XposedHelpers.callMethod(wct, "setFocusable", task.token, true);
-                    XposedHelpers.callMethod(wct, "setHidden", task.token, false);
+                    // Re-adopting a still task (parked across exit/lock or
+                    // transferred): keep it hidden through adoption so it
+                    // never flashes visible or autoplays; the snapshot
+                    // cover is its face until the user resumes it.
+                    boolean adoptStill = stillByToken.containsKey(task.token);
+                    XposedHelpers.callMethod(wct, "setHidden", task.token, adoptStill);
                     if (collectFromMain) XposedHelpers.callMethod(wct, "reorder", homeForCollection(task), true);
                     XposedHelpers.callMethod(wct, "reorder", task.token, true);
                     // Existing listener is retired by the organizer, never globally replaced.
@@ -3325,7 +3713,9 @@ public final class MiStepHost {
             String detail;
             try {
                 Object core = rootInfo(task);
-                ready = ordinaryRoot(core, 6) && XposedHelpers.getBooleanField(core, "isVisible")
+                boolean adoptStill = stillByToken.containsKey(task.token);
+                ready = ordinaryRoot(core, 6)
+                        && (XposedHelpers.getBooleanField(core, "isVisible") || adoptStill)
                         && controllerOwns(slot, task.id, task.token)
                         && getSurfaceField(slot.controller, "mTaskLeash") != null;
                 detail = "core/controller/leash=" + ready;
@@ -3339,12 +3729,21 @@ public final class MiStepHost {
                     bindTask(slot, task.id, task.token);
                     slot.pkg = task.pkg;
                     slot.occupied = true;
-                    slot.taskVisible = true;
+                    slot.taskVisible = !slot.still;
                     slot.launching = false;
                     slot.windowMode = 6; // Confirmed from Core and this controller above.
                     slot.promoting = false;
                     slot.parked = false;
                     transferBusy = false;
+                    if (slot.still) {
+                        StillRecord record = stillRecord(slot);
+                        if (record != null) {
+                            record.hiddenApplied = true;
+                            record.transferring = false;
+                        }
+                        log("still re-adopted hidden slot=" + slot.index
+                                + " task=" + task.id + " pkg=" + slot.pkg);
+                    }
                     updateHint(slot);
                     updateTouchRegion(slot);
                     reapplyScale(slot);
@@ -3382,6 +3781,7 @@ public final class MiStepHost {
         slot.pkg = task.pkg;
         slot.occupied = true;
         returnToSystem(slot, false, () -> {
+            dropStillRecord(task.token, "adoption-failed");
             clearSlot(slot);
             failure.accept(error + "; handed back alive");
         }, rollback -> {
@@ -3403,7 +3803,24 @@ public final class MiStepHost {
     }
 
     private void returnToSystem(Slot slot, boolean front, boolean liveMainReveal,
-            boolean nativeAlreadyFullscreen, Runnable success, Consumer<String> failure) {
+            boolean nativeAlreadyFullscreen, Runnable successIn, Consumer<String> failureIn) {
+        // v1.0.62: this exact task leaves our ownership; its sweep
+        // rows come out before the transfer so no delayed sweep can
+        // hide the released leash. Failure puts them back.
+        final java.util.List<MiStepExitSweep.Row> sweptRows =
+                removeExitSweepRows(slot, slot.taskId, slot.taskToken);
+        final long sweptEpoch = exitSweepEpoch;
+        final java.util.concurrent.atomic.AtomicBoolean terminal =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable success = () -> {
+            terminal.set(true);
+            successIn.run();
+        };
+        Consumer<String> failure = error -> {
+            if (terminal.compareAndSet(false, true))
+                restoreExitSweepRows(sweptRows, sweptEpoch, "return-failed");
+            failureIn.accept(error);
+        };
         Promotion ticket = new Promotion(slot, new Slot[0]);
         ticket.background = !front;
         ticket.revealTransition = liveMainReveal ? topTransition : null;
@@ -3786,6 +4203,7 @@ public final class MiStepHost {
         }
         try {
             root.setVisibility(View.VISIBLE);
+        if (sideInputViewport != null) sideInputViewport.setVisibility(View.VISIBLE);
             root.setAlpha(1f);
             root.requestLayout();
             root.invalidate();
@@ -3892,8 +4310,16 @@ public final class MiStepHost {
      * 呼出/退出为 300ms 整屏缩放动画（system_server 侧 2.2.4+ 的 anim 命令）；
      * 动画结束后再写一次稳态续租，避免 4 秒租约把进行中的动画取消。
      */
-    private static final long ZOOM_ANIM_MS = 340L;
-    private android.animation.ValueAnimator workspaceAnimator;
+    private static final long ZOOM_ANIM_MS = 420L; // v1.0.45 slower+smoother per user
+    private VsyncAnim.Handle workspaceAnimator;
+    // v1.0.45 fade fast path: surfaces/leashes/visibility resolved once
+    // at fade start; per frame only alphas are written (no reflection,
+    // no wallpaper-hole redraw every frame).
+    private java.util.List<Object[]> fadePlan;
+    private Object fadeViewport;
+    private float fadeHoleAlpha = -1f;
+    private boolean fadeFirstFrame;
+    private boolean fadeExiting;
     private long workspaceGeneration;
     private volatile float workspaceAlpha = 1f;
     private boolean workspaceEntering;
@@ -3907,7 +4333,12 @@ public final class MiStepHost {
         final long generation = ++workspaceGeneration;
         workspaceEntering = true;
         zoomAnimUntil = SystemClock.uptimeMillis() + 1000L;
+        suppressAllStill("workspace-entry-pre");
+        // v1.0.59: fresh entry reconciles too (was host-start and
+        // retained re-entry only); non-still residue clears here.
+        reconcileStillMuted("workspace-entry");
         setWorkspaceAlpha(0f);
+        prearmEntrySurfaces();
         awaitWorkspaceFrame(generation, 0, ready);
     }
 
@@ -3967,6 +4398,13 @@ public final class MiStepHost {
             Runnable reveal = () -> prepareWorkspaceBackdrop(generation, 0, () -> {
                 if (generation != workspaceGeneration || root != enteringRoot || !screenOn || keyguardLocked
                         || scene != ACTIVE && scene != RESUMING) return;
+                // v1.0.52: last synchronous suppress before reveal;
+                // visibility repair must never beat this.
+                suppressAllStill("workspace-entry-reveal");
+                // Backing + leash radius preset before the first fade
+                // frame, so occupied cells are rounded from frame one
+                // (entry wedge flash, v1.0.39).
+                prearmEntrySurfaces();
                 writeZoomAnimated(true);
                 setZoomState(true);
                 scheduleMainCropClear(900L);
@@ -4005,8 +4443,83 @@ public final class MiStepHost {
         if (topBar != null) topBar.setAlpha(workspaceAlpha);
         if (tabletTools != null) tabletTools.setAlpha(workspaceAlpha);
         if (topTaskPane != null) topTaskPane.setAlpha(workspaceAlpha);
-        if (toolbarPill != null) toolbarPill.setAlpha(workspaceAlpha);
+        if (toolbarPill != null) toolbarPill.setAlpha(workspaceAlpha * toolbarPillFade);
         for (View frame : frameViews) if (frame != null) frame.setAlpha(workspaceAlpha);
+        if (fadePlan != null) {
+            // Fast path (v1.0.45): plan resolved at fade start. Per
+            // frame: view alphas + one transaction of surface alphas.
+            // Wallpaper hole redraws are quantised to 0.025 alpha steps
+            // (full-screen bitmap redraw every frame was the jank).
+            if (globalBacking != null && layout != null && !layout.tabletLandscape) {
+                globalBacking.setAlpha(workspaceAlpha);
+                if (globalBacking.getBackground() instanceof WallpaperCropDrawable
+                        && (fadeHoleAlpha < 0f
+                                || Math.abs(workspaceAlpha - fadeHoleAlpha) >= 0.025f
+                                || workspaceAlpha == 0f || workspaceAlpha == 1f)) {
+                    fadeHoleAlpha = workspaceAlpha;
+                    ((WallpaperCropDrawable) globalBacking.getBackground())
+                            .setMainHole(workspaceMainHole(),
+                                    RenderGeometry.radius(RenderGeometry.MAIN_RADIUS, screenW));
+                }
+            }
+            boolean movingBackdrop = layout != null && layout.tabletLandscape;
+            android.graphics.RectF hole = movingBackdrop ? workspaceMainHole() : null;
+            updateWorkspaceBacking(topStripBacking, hole);
+            updateWorkspaceBacking(mainGapBacking, hole);
+            Object tx = null;
+            try {
+                if (fadeViewport != null && previousAlpha == 0f && workspaceAlpha > 0f) {
+                    tx = Class.forName("android.view.SurfaceControl$Transaction")
+                            .getDeclaredConstructor().newInstance();
+                    XposedHelpers.callMethod(tx, "setAlpha", fadeViewport, 1f);
+                    XposedHelpers.callMethod(tx, "show", fadeViewport);
+                }
+                // v1.0.55 exit ghost: square cell backing / top stroke are
+                // buffer layers under the task parent; parent alpha alone
+                // left them composited after exit (two square rectangles
+                // over the desktop). Write every layer explicitly in this
+                // one transaction and hide them all on the final frame.
+                boolean fadeFinalHide = fadeExiting && workspaceAlpha == 0f;
+                if (fadeFinalHide && fadeViewport != null) {
+                    if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction")
+                            .getDeclaredConstructor().newInstance();
+                    XposedHelpers.callMethod(tx, "setAlpha", fadeViewport, 0f);
+                    XposedHelpers.callMethod(tx, "hide", fadeViewport);
+                }
+                for (Object[] entry : fadePlan) {
+                    Slot slot = (Slot) entry[4];
+                    LiveSwapVisualLease.writeAlpha(slot.hint,
+                            taskCellsCovered && slot.index != SLOT_TOP ? 0f : workspaceAlpha);
+                    boolean visible = (Boolean) entry[1];
+                    if (slot.view != null) slot.view.setAlpha(visible ? 1f : 0f);
+                    if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction")
+                            .getDeclaredConstructor().newInstance();
+                    // Radius rides the first fade transaction (entry
+                    // wedge prearm), then alphas only.
+                    if (entry[2] != null && fadeFirstFrame) {
+                        try { XposedHelpers.callMethod(tx, "setCornerRadius",
+                                entry[2], (Float) entry[3]); }
+                        catch (Throwable ignored) {}
+                        try { XposedHelpers.callMethod(tx, "setShadowRadius", entry[2], 0f); }
+                        catch (Throwable ignored) {}
+                    }
+                    // v1.0.56: guard each layer; one invalid surface
+                    // must not abort the transaction before apply().
+                    writeFadeLayer(tx, entry[0], visible ? workspaceAlpha : 0f,
+                            fadeFinalHide, visible && previousAlpha == 0f
+                                    && workspaceAlpha > 0f);
+                    writeFadeLayer(tx, entry[5], workspaceAlpha, fadeFinalHide,
+                            previousAlpha == 0f && workspaceAlpha > 0f);
+                    writeFadeLayer(tx, entry[6],
+                            Math.min(workspaceAlpha, 0.79f), fadeFinalHide,
+                            previousAlpha == 0f && workspaceAlpha > 0f);
+                }
+                if (tx != null) XposedHelpers.callMethod(tx, "apply");
+            } catch (Throwable error) { log("workspace surface fade: " + error); }
+            finally { closeSurfaceObject(tx, "close"); }
+            fadeFirstFrame = false;
+            return;
+        }
         if (globalBacking != null && layout != null && !layout.tabletLandscape) {
             globalBacking.setAlpha(workspaceAlpha);
             if (globalBacking.getBackground() instanceof WallpaperCropDrawable)
@@ -4043,11 +4556,61 @@ public final class MiStepHost {
                 Object surface = getSurfaceField(slot.controller, "mSurfaceControl");
                 if (surface == null || !Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid"))) continue;
                 if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction").getDeclaredConstructor().newInstance();
+                if (visible) {
+                    // Radius in the SAME transaction as the fade alpha:
+                    // a native relayout may have reset the leash radius
+                    // while suspended, and the first fade frame must
+                    // already be rounded (entry wedge flash).
+                    Object leash = getSurfaceField(slot.controller, "mTaskLeash");
+                    if (leash != null) {
+                        try { XposedHelpers.callMethod(tx, "setCornerRadius", leash,
+                                slotCornerRadius(slot) / Math.max(0.05f, scaleFor(slot))); }
+                        catch (Throwable ignored) {}
+                        try { XposedHelpers.callMethod(tx, "setShadowRadius", leash, 0f); }
+                        catch (Throwable ignored) {}
+                    }
+                }
                 XposedHelpers.callMethod(tx, "setAlpha", surface, visible ? workspaceAlpha : 0f);
+            }
+            if (workspaceAlpha == 0f) {
+                // v1.0.55: no-plan alpha-0 (screen-off exit, entry staging)
+                // must also clear square backing/stroke layers, not only
+                // task parents; entry fade shows them again.
+                for (int i = 1; i < slots.length; i++) {
+                    Slot slot = slots[i];
+                    if (slot == null) continue;
+                    for (Object layer : new Object[]{slot.cellBackground, slot.topStroke}) {
+                        if (layer == null) continue;
+                        if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction")
+                                .getDeclaredConstructor().newInstance();
+                        XposedHelpers.callMethod(tx, "setAlpha", layer, 0f);
+                        XposedHelpers.callMethod(tx, "hide", layer);
+                    }
+                }
+                if (sideViewport != null) {
+                    if (tx == null) tx = Class.forName("android.view.SurfaceControl$Transaction")
+                            .getDeclaredConstructor().newInstance();
+                    XposedHelpers.callMethod(tx, "setAlpha", sideViewport, 0f);
+                    XposedHelpers.callMethod(tx, "hide", sideViewport);
+                }
             }
             if (tx != null) XposedHelpers.callMethod(tx, "apply");
         } catch (Throwable error) { log("workspace surface fade: " + error); }
         finally { closeSurfaceObject(tx, "close"); }
+    }
+
+    private void writeFadeLayer(Object tx, Object surface, float alpha,
+            boolean hide, boolean show) {
+        if (surface == null) return;
+        try {
+            if (!Boolean.TRUE.equals(XposedHelpers.callMethod(surface, "isValid")))
+                return;
+            XposedHelpers.callMethod(tx, "setAlpha", surface, alpha);
+            if (hide) XposedHelpers.callMethod(tx, "hide", surface);
+            else if (show) XposedHelpers.callMethod(tx, "show", surface);
+        } catch (Throwable error) {
+            log("fade layer write skipped: " + error);
+        }
     }
 
     private android.graphics.RectF workspaceMainHole() {
@@ -4071,34 +4634,75 @@ public final class MiStepHost {
     }
 
     private void playWorkspaceFade(boolean entering, long generation, Runnable complete) {
-        android.animation.ValueAnimator previous = workspaceAnimator;
+        VsyncAnim.Handle previous = workspaceAnimator;
         workspaceAnimator = null;
         if (previous != null) previous.cancel();
+            fadePlan = null; fadeViewport = null;
         final float from = entering ? 0f : workspaceAlpha;
-        android.animation.ValueAnimator animator = android.animation.ValueAnimator.ofFloat(from, entering ? 1f : 0f);
-        animator.setDuration(ZOOM_ANIM_MS);
-        animator.setInterpolator(new android.view.animation.PathInterpolator(.22f, .61f, .21f, 1f));
-        animator.addUpdateListener(value -> {
-            if (workspaceAnimator == animator && generation == workspaceGeneration)
-                setWorkspaceAlpha((Float) value.getAnimatedValue());
-        });
-        animator.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator value) {
-                if (workspaceAnimator != animator || generation != workspaceGeneration) return;
-                workspaceAnimator = null;
-                if (entering) workspaceEntering = false;
-                setWorkspaceAlpha(entering ? 1f : 0f);
-                if (complete != null) complete.run();
-            }
-        });
-        workspaceAnimator = animator;
-        if (layout.tabletLandscape) animator.setStartDelay(Math.max(0L,
-                workspaceZoomStart - SystemClock.uptimeMillis()));
-        animator.start();
-        if (layout.tabletLandscape && SystemClock.uptimeMillis() > workspaceZoomStart)
-            animator.setCurrentPlayTime(Math.min(ZOOM_ANIM_MS,
-                    SystemClock.uptimeMillis() - workspaceZoomStart));
+        final float to = entering ? 1f : 0f;
+        fadeExiting = !entering;
+        buildFadePlan();
+        // Land the exact first frame synchronously: no one-frame
+        // flash of the settled workspace before vsync takes over.
+        setWorkspaceAlpha(from);
+        boolean[] cancelled = {false};
+        Runnable startAnim = () -> {
+            if (cancelled[0] || generation != workspaceGeneration) return;
+            workspaceAnimator = VsyncAnim.start(
+                    entering ? "workspace-enter" : "workspace-exit",
+                    ZOOM_ANIM_MS,
+                    fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                    fraction -> {
+                        if (generation == workspaceGeneration)
+                            setWorkspaceAlpha(from + (to - from) * fraction);
+                    },
+                    () -> {
+                        if (generation != workspaceGeneration) return;
+                        workspaceAnimator = null;
+                        if (entering) workspaceEntering = false;
+                        // Final alpha while the plan is alive: exit hides
+                        // surface/backing/stroke/viewport in that frame.
+                        setWorkspaceAlpha(to);
+                        fadePlan = null;
+                        fadeViewport = null;
+                        if (complete != null) complete.run();
+                    }, MiStepHost::log);
+        };
+        long delay = layout != null && layout.tabletLandscape
+                ? Math.max(0L, workspaceZoomStart - SystemClock.uptimeMillis()) : 0L;
+        if (delay > 0L) {
+            workspaceAnimator = () -> cancelled[0] = true;
+            main.postDelayed(startAnim, delay);
+        } else startAnim.run();
     }
+
+    /** Resolve every fade surface once; frames then write alphas only. */
+    private void buildFadePlan() {
+        fadePlan = new java.util.ArrayList<>();
+        fadeViewport = sideViewport;
+        fadeHoleAlpha = -1f;
+        fadeFirstFrame = true;
+        for (int i = 1; i < slots.length; i++) {
+            Slot slot = slots[i];
+            if (slot == null) continue;
+            // v1.0.55: a slot excluded here (not owned, surface already
+            // gone) still owned a square backing layer that survived
+            // exit as a ghost rectangle. Plan every slot that has any
+            // layer; only the task surface write keeps the ownership gate.
+            boolean owned = ownsCellPresentation(slot);
+            Object surface = owned ? getSurfaceField(slot.controller, "mSurfaceControl") : null;
+            if (surface == null && slot.cellBackground == null && slot.topStroke == null) continue;
+            boolean visible = surface != null && cellPresentationVisible(slot);
+            Object leash = visible ? getSurfaceField(slot.controller, "mTaskLeash") : null;
+            float radius = leash == null ? 0f
+                    : slotCornerRadius(slot) / Math.max(0.05f, scaleFor(slot));
+            fadePlan.add(new Object[]{surface, visible, leash, radius, slot,
+                    slot.cellBackground, slot.topStroke});
+            if (slot.hint != null && slot.hint.getBackground() != null)
+                slot.hint.getBackground().setAlpha(255);
+        }
+    }
+
     /** 动画期间宿主不得写普通稳态（会取消动画）；心跳按此时间窗跳过。 */
     private volatile long zoomAnimUntil;
     private long zoomCommandGeneration;
@@ -4133,10 +4737,26 @@ public final class MiStepHost {
         writeZoomLine(command, System.currentTimeMillis());
     }
 
+    // A3: last fully-delivered zoom command and its lease timestamp.
+    // Consumers expire a request 15s after its timestamp
+    // (ZoomCommand.ACTIVE_TIMEOUT_MS); the 4s heartbeat only has to
+    // renew before that, so an identical command younger than 7s is
+    // not rewritten to file/Settings/broadcast. Renewal then lands
+    // at ~8s, leaving ~7s of margin (one missed heartbeat still
+    // renews at ~12s, inside the lease). Anim commands, value
+    // changes, clock jumps and any transport failure always write.
+    private String lastZoomWrittenCommand;
+    private long lastZoomWrittenAtMs;
+
     private void writeZoomLine(String command, long issuedAt) {
         if (keyguardLocked || !screenOn) command = "1 0 0";
+        long zoomAgeMs = issuedAt - lastZoomWrittenAtMs;
+        if (!command.startsWith("anim")
+                && command.equals(lastZoomWrittenCommand)
+                && zoomAgeMs >= 0L && zoomAgeMs < 7000L) return;
         // Independent transport: a failed private-file write must not suppress zoom/restore.
-        broadcastZoom(command, issuedAt);
+        boolean broadcastOk = broadcastZoom(command, issuedAt);
+        boolean fileOk = false;
         try {
             java.io.File f = new java.io.File(ctx.getFilesDir(), "mistep-zoom");
             android.util.AtomicFile file = new android.util.AtomicFile(f);
@@ -4148,7 +4768,7 @@ public final class MiStepHost {
                 // system_server 需要读这个文件来应用单手模式缩放；AtomicFile 默认 0600，必须放开读权限。
                 if (!f.setReadable(true, false)) {
                     log("writeZoom: setReadable(false) returned false");
-                }
+                } else fileOk = true;
             } catch (java.io.IOException failure) {
                 if (stream != null) file.failWrite(stream);
                 throw failure;
@@ -4157,26 +4777,35 @@ public final class MiStepHost {
         } catch (Throwable t) {
             log("writeZoom failed: " + t);
         }
+        // Only a fully delivered write may suppress the next renewal;
+        // a failed transport retries on the very next call as before.
+        if (broadcastOk && fileOk && !command.startsWith("anim")) {
+            lastZoomWrittenCommand = command;
+            lastZoomWrittenAtMs = issuedAt;
+        }
     }
 
 
     /** 广播直投：绕过 system_server 读 SystemUI 私有文件的权限/SELinux 限制。 */
-    private void broadcastZoom(String command, long issuedAt) {
+    private boolean broadcastZoom(String command, long issuedAt) {
         try {
             String encoded = ZoomChannelState.encode(command, issuedAt);
             String steady = command.trim();
             if (steady.startsWith("anim")) {
                 String[] parts = steady.split("\\s+");
-                if (parts.length < 4) return;
+                if (parts.length < 4) return false;
                 steady = parts[1] + " " + parts[2] + " " + parts[3];
             }
             boolean changed = !command.equals(lastBroadcastZoom);
+            boolean settingsOk = true;
             try {
                 // A heartbeat renews the timestamp too; rereading Settings must not renew it.
                 if (!android.provider.Settings.Global.putString(ctx.getContentResolver(), "mistep_zoom", encoded)) {
+                    settingsOk = false;
                     log("zoom settings write returned false");
                 }
             } catch (Throwable settingsError) {
+                settingsOk = false;
                 log("zoom settings write failed: " + settingsError);
             }
             String[] parts = steady.split("\\s+");
@@ -4192,8 +4821,10 @@ public final class MiStepHost {
             ctx.sendBroadcast(intent);
             if (changed) log("zoom broadcast sent: " + command);
             lastBroadcastZoom = command;
+            return settingsOk;
         } catch (Throwable error) {
             log("zoom broadcast failed: " + error);
+            return false;
         }
     }
     private void startInternal() {
@@ -4357,7 +4988,7 @@ public final class MiStepHost {
                 @Override public void onDragStart(MotionEvent event) { beginWindowDrag(event); }
                 @Override public void onDragMove(MotionEvent event) { updateWindowDrag(event); }
                 @Override public void onDragEnd(MotionEvent event) { finishWindowDrag(event); }
-                @Override public void onOpenLandscape() { openTopFace(true); }
+                @Override public void onOpenLandscape() { toggleTopFace(); }
                 @Override public void onTaskCellsCovered(boolean covered) { setTaskCellsCovered(covered); }
             });
             refreshQuickApps();
@@ -4434,7 +5065,12 @@ public final class MiStepHost {
                 View backing = new View(ctx);
                 backing.setClickable(false);
                 backing.setFocusable(false);
-                backing.setBackground(HyperOsStyle.topBackground(ctx));
+                // Phone: transparent until the exact wallpaper composite
+                // arrives; a flat square backing painted the entry wedge
+                // for ~1s while the blurred wallpaper was still loading.
+                if (layout.tabletLandscape)
+                    backing.setBackground(HyperOsStyle.topBackground(ctx));
+                else backing.setBackgroundColor(0x00000000);
                 int[] cell=layout.cellBounds(i-1);
                 FrameLayout.LayoutParams rlp = layout.tabletLandscape
                         ? new FrameLayout.LayoutParams(cell[2]-cell[0], sideSegmentHeight(i))
@@ -4463,6 +5099,15 @@ public final class MiStepHost {
                     return;
                 }
                 if (scene != ACTIVE || !screenOn || keyguardLocked || root.getVisibility() != View.VISIBLE) {
+                    // v1.0.50: still ban lease must keep refreshing
+                    // while exited/locked. Before, heartbeat returned
+                    // here, the 16s server lease expired outside the
+                    // workspace, and the still app was unbanned behind
+                    // our back -- state then depended on re-entry/swap
+                    // timing (silent on re-entry, brief sound on swap).
+                    sweepStillOrphans();
+                    for (StillRecord record : stillByToken.values())
+                        requestStillMute(record);
                     main.postDelayed(this, 4000L);
                     return;
                 }
@@ -4498,8 +5143,35 @@ public final class MiStepHost {
                     if (s.promoting) {
                         continue;
                     }
+                    // v1.0.49: freeze heartbeat redraws during swap
+                    // animation; competing reapply/wallpaper work
+                    // made motion look jittery despite fast frames.
+                    // v1.0.50: lease refresh is not a redraw; never
+                    // skip it, or a long swap sequence lets it lapse.
+                    if (liveSwapInputBlocked) {
+                        if (s.still) {
+                            StillRecord r = stillRecord(s);
+                            if (r != null) requestStillMute(r);
+                        }
+                        continue;
+                    }
                     reapplyScale(s);
-                    if (!s.taskVisible) scheduleSideVisibilityRepair(s);
+                    if (s.still) {
+                        // A4: steady heartbeat only renews the ban lease
+                        // (the audio guard; 4s renewal vs 16s lease).
+                        // Full re-suppress (media pause + re-hide +
+                        // TaskView invisible) stays on every event path:
+                        // still enter, re-entry, side/top/live swap,
+                        // drag settle, reapply, taskinfo-visible. If a
+                        // revive was reported (taskVisible), the hide
+                        // never landed, or a transfer is in flight,
+                        // heartbeat still runs the full suppress.
+                        StillRecord r = stillRecord(s);
+                        if (r != null && !s.taskVisible && r.hiddenApplied
+                                && !r.transferring) requestStillMute(r);
+                        else suppressStill(s, "heartbeat");
+                    }
+                    else if (!s.taskVisible) scheduleSideVisibilityRepair(s);
                 }
                 main.postDelayed(this, 4000L);
             }
@@ -4587,6 +5259,7 @@ public final class MiStepHost {
     }
 
     private void captureMainIntoTop() {
+        if (slots[SLOT_TOP].still) { onSlotTapped(SLOT_TOP); return; }
         if(!topReady() || !topFace || slots[SLOT_TOP].occupied || topTaskState.busy() || topTransition!=null)return;
         TopCandidate current=currentTopCandidate();
         if(current==null) {
@@ -4806,7 +5479,7 @@ public final class MiStepHost {
 
     private void prepareLiveTopRoll() {
         ++topFaceGeneration;
-        topTaskPane.occupied(slots[SLOT_TOP].occupied && !slots[SLOT_TOP].parked);
+        topTaskPane.occupied(slots[SLOT_TOP].occupied && !slots[SLOT_TOP].parked && !slots[SLOT_TOP].still);
         // Paint the other live face after SurfaceView clears its transparent hole.
         // The projected faces meet at an edge, so this does not cover the live task.
         topBar.bringToFront();
@@ -4896,7 +5569,7 @@ public final class MiStepHost {
 
     static void requestTopBack(Object token) {
         MiStepHost h=sInstance;
-        if(h==null || !h.layout.tabletLandscape || token==null
+        if(h==null || !h.layout.tabletLandscape || token==null || h.slots[SLOT_TOP].still
                 || !token.equals(topDismissToken()))return;
         try { MiStepTopBack.request(h.ctx,token); log("tablet inner-edge back requested"); }
         catch(Throwable error) {log("tablet inner-edge back unavailable: "+error);}
@@ -4928,6 +5601,7 @@ public final class MiStepHost {
 
     static boolean beginTopDismiss(float dx,Object token) {
         MiStepHost h=sInstance;
+        if(h!=null && h.slots[SLOT_TOP].still)return false;
         if(token==null || !token.equals(topDismissToken()) || !topDismissDirectionAllowed(dx))return false;
         final Slot upper=h.slots[SLOT_TOP];
         final long binding=upper.taskEpoch,epoch=h.sceneEpoch;
@@ -5029,6 +5703,19 @@ public final class MiStepHost {
         if(h!=null && h.topRoll!=null)h.topRoll.finishGesture(cancelled);
     }
 
+    /** v1.0.63: bottom pill "Mi Step" title toggles the top window.
+     *  It already opened the top face; now a second tap flips back
+     *  through the same settled(false) path as the two-finger flip,
+     *  so still/occupied top tasks keep their existing semantics.
+     *  Tablet landscape keeps the old open-only behaviour. */
+    private void toggleTopFace() {
+        if (layout.tabletLandscape || !topFace) { openTopFace(true); return; }
+        if (!topReady() || topRoll.rolling() || topTransition != null) return;
+        MiStepClipboard.get(ctx).close(); MiStepScanner.closeImmediately();
+        topSelectionPending = false; prepareLiveTopRoll(); topRoll.show(false);
+        log("top face toggle close via pill title");
+    }
+
     private void openTopFace(boolean manual) {
         if(!topReady() || topRoll.rolling() || topTransition!=null)return;
         if(topFace) {if(!slots[SLOT_TOP].occupied)showTopCandidates(); return;}
@@ -5052,7 +5739,10 @@ public final class MiStepHost {
         if(!taskFace) {
 
             Slot upper=slots[SLOT_TOP];
-            if(upper.occupied) {
+            if(upper.occupied && upper.still) {
+                // Face flip keeps still: never hand the hidden task back.
+                log("upper still retained across face flip task=" + upper.taskId);
+            } else if(upper.occupied) {
                 Boolean mainOccupied=mainTaskOccupiedBeside(upper.taskId);
                 boolean occupiedOrUnknown=mainOccupied==null || mainOccupied;
                 if(TopTaskReturnPolicy.keepUpperTask(occupiedOrUnknown)) {
@@ -5069,6 +5759,7 @@ public final class MiStepHost {
         }
         topSelectionPending=false;
         updateHint(slots[SLOT_TOP]); root.requestLayout(); refreshHostTouchRegion();
+        scheduleAllStillSuppress("top-face-flip");
     }
 
     private TopCandidate candidate(Object info, Slot source) {
@@ -5090,7 +5781,7 @@ public final class MiStepHost {
 
     private void showTopCandidates() {
         if(topTaskPane==null || !topFace || !topReady())return;
-        topTaskPane.occupied(slots[SLOT_TOP].occupied && !slots[SLOT_TOP].parked);
+        topTaskPane.occupied(slots[SLOT_TOP].occupied && !slots[SLOT_TOP].parked && !slots[SLOT_TOP].still);
         root.requestLayout();
     }
 
@@ -5139,6 +5830,7 @@ public final class MiStepHost {
             TopCandidate checked=candidate(fresh,selected.source);
             TopTaskState.Ticket ticket=topTaskState.request(checked.key,sceneEpoch,true,checked.landscape,manual,selected.source==null);
             if(ticket==null) {cancelTopTaskTransition();failure.run();return;}
+            if (selected.source != null) markStillTransferring(selected.source);
             topTaskPane.message("正在接入原任务…");
             if(selected.source==null)adoptTopTask(checked,ticket,true,success,failure);
             else returnToSystem(selected.source,false,()->{
@@ -5306,6 +5998,8 @@ public final class MiStepHost {
         boolean returnFront=front;
         try { if(topFromMain && origin==null && findMainTask()==null)returnFront=true; } catch(Throwable ignored){}
         final boolean bringingFront=returnFront;
+        if (upper.still && bringingFront) resumeStill(upper, true);
+        else if (upper.still && !front) markStillTransferring(upper);
         returnToSystem(upper,bringingFront,liveMainReveal,()->{
             topTaskState.release(key,dismissed);clearSlot(upper);topOriginalSlot=null;
             Runnable finish=()->{
@@ -5318,8 +6012,13 @@ public final class MiStepHost {
                 if(after!=null)after.run();finishPendingSuspend();
             };
             if(!front && origin!=null && isActive(origin) && !origin.occupied && scene==ACTIVE)
-                adoptExisting(origin,task,finish,error->{log("upper return original unavailable: "+error);finish.run();});
-            else finish.run();
+                adoptExisting(origin,task,finish,error->{
+                    dropStillRecord(task.token, "upper-return-adopt-failed");
+                    log("upper return original unavailable: "+error);finish.run();});
+            else {
+                if (!front) dropStillRecord(task.token, "upper-returned-background");
+                finish.run();
+            }
             log("upper task returned alive="+task.id+" front="+bringingFront+" dismissed="+dismissed);
         },error->{
             cancelTopTaskTransition();
@@ -5490,8 +6189,45 @@ public final class MiStepHost {
                 slot.rect[2] - slot.rect[0], slot.rect[3] - slot.rect[1]);
     }
 
+    /**
+     * Undo applyStillHint (v1.0.44): still set text=" ", transparent
+     * colour and the snapshot background; the top slot never restored
+     * any of it, so the empty top window lost its centre "+" (the
+     * plus only draws when text is empty) after a still task left it.
+     */
+    private void restoreEmptyHint(Slot slot) {
+        if (slot.hint == null) return;
+        slot.hint.setClickable(true);
+        if (slot.hint.getBackground() instanceof StillDrawable) {
+            // Force the glass back even while occupied (hint hidden):
+            // refreshEmptyHintBackdrop skips occupied slots, which
+            // would leave the stale snapshot for the next empty state.
+            if (layout != null && !layout.tabletLandscape && slot.rect != null)
+                slot.hint.setBackground(slot.index == SLOT_TOP
+                        ? topGlass(slot.rect[0], slot.rect[1])
+                        : cellGlass(slot.rect[0], slot.rect[1]));
+            else slot.hint.setBackground(HyperOsStyle.topBackground(ctx));
+        }
+        refreshEmptyHintBackdrop(slot);
+        if (slot.hint instanceof TextView) {
+            TextView label = (TextView) slot.hint;
+            boolean parked = slot.parked && slot.index != SLOT_TOP;
+            label.setText(parked ? "恢复" : "");
+            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP,
+                    parked ? 15f : 38f);
+            label.setTextColor(parked ? HyperOsStyle.accent(ctx)
+                    : layout != null && !layout.tabletLandscape
+                            ? RenderGeometry.PLUS : HyperOsStyle.textSecondary(ctx));
+            label.setContentDescription(parked ? "已保留的窗口，点按恢复"
+                    : slot.index == SLOT_TOP ? "空白窗口，点按添加主屏应用"
+                            : "空白窗口，点按添加应用");
+            label.invalidate();
+        }
+    }
+
     /** 空格子显示"+"提示；有任务时隐藏。 */
     private void updateHint(Slot slot) {
+        syncStillFlag(slot);
         if (slot.index != SLOT_TOP && slot.hint != null)
             LiveSwapVisualLease.writeAlpha(slot.hint, taskCellsCovered ? 0f : workspaceAlpha);
         if (!presentsSlot(slot)) {
@@ -5501,7 +6237,9 @@ public final class MiStepHost {
         }
         if(slot.index==SLOT_TOP) {
             ensureCellBackground(slot); updateCellSurfaceVisibility(slot);
-            if(topTaskPane!=null)topTaskPane.occupied(slot.occupied && !slot.parked);
+            if (slot.still || stillVisualHold(slot)) applyStillHint(slot);
+            else restoreEmptyHint(slot);
+            if(topTaskPane!=null)topTaskPane.occupied(slot.occupied && !slot.parked && !slot.still);
             refreshHostTouchRegion();
             return;
         }
@@ -5510,17 +6248,11 @@ public final class MiStepHost {
         if (slot.hint == null) {
             return;
         }
-        refreshEmptyHintBackdrop(slot);
-        if (slot.hint instanceof TextView) {
-            TextView label = (TextView) slot.hint;
-            label.setText(slot.parked ? "恢复" : "");
-            label.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP,
-                    slot.parked ? 15f : 38f);
-            label.setTextColor(slot.parked
-                    ? HyperOsStyle.accent(ctx) : HyperOsStyle.textSecondary(ctx));
-            label.setContentDescription(slot.parked
-                    ? "已保留的窗口，点按恢复" : "空白窗口，点按添加应用");
+        if (slot.still || stillVisualHold(slot)) {
+            applyStillHint(slot);
+            return;
         }
+        restoreEmptyHint(slot);
         slot.hint.setVisibility((slot.occupied && !slot.parked)
                 || (sideCompacting && slot.sideRow >= 0) ? View.GONE : View.VISIBLE);
     }
@@ -5542,7 +6274,7 @@ public final class MiStepHost {
     private boolean cellPresentationVisible(Slot slot) {
         boolean inViewport = sideScrolling && slot.sideRow >= 0 ? slot.sidePrepared : presentsSlot(slot);
         return inViewport && !(taskCellsCovered && slot.index != SLOT_TOP)
-                && slot.occupied && !slot.parked && slot.taskToken != null
+                && slot.occupied && !slot.parked && !slot.still && slot.taskToken != null
                 && controllerOwns(slot, slot.taskId, slot.taskToken)
                 && (slot.index!=SLOT_TOP || topFace
                         || (topRoll!=null && (topRoll.rolling() || topRoll.showingTask())));
@@ -5551,7 +6283,10 @@ public final class MiStepHost {
     /** The same gate owns normal updates, workspace fades and covered task cells. */
     private void updateCellSurfaceVisibility(Slot slot) {
         if (!ownsCellPresentation(slot)) return;
-        boolean visible = cellPresentationVisible(slot);
+        // v1.0.58: callbacks after exit must never re-show a cell.
+        boolean exited = scene == SUSPENDED
+                || (scene == SUSPENDING && workspaceAlpha == 0f);
+        boolean visible = !exited && cellPresentationVisible(slot);
         // An empty native container can be re-shown by SurfaceView's next position frame.
         // Its RenderNode must also be transparent; keep its surface alive for the next launch.
         if (slot.view != null) slot.view.setAlpha(visible ? 1f : 0f);
@@ -5625,6 +6360,12 @@ public final class MiStepHost {
 
     /** A host-owned backing stays inside the cell, below the real task, even for translucent apps. */
     private void ensureCellBackground(Slot slot) {
+        // v1.0.56: never (re)create/show a backing while exited; ungated
+        // callers resurrected the ghost rectangles after the exit fade.
+        if (scene == SUSPENDED || (scene == SUSPENDING && workspaceAlpha == 0f)) {
+            removeCellBackground(slot);
+            return;
+        }
         if ((!slot.occupied && !slot.launching && !slot.promoting) || slot.parked
                 || (sideScrolling && slot.sideRow >= 0)) {
             removeCellBackground(slot);
@@ -5717,7 +6458,8 @@ public final class MiStepHost {
             XposedHelpers.callMethod(transaction, "setWindowCrop", background,
                     new Rect(0, 0, width, height));
             XposedHelpers.callMethod(transaction, "setLayer", background, -1);
-            try { XposedHelpers.callMethod(transaction, "setAlpha", background, 1f); }
+            try { XposedHelpers.callMethod(transaction, "setAlpha", background,
+                    workspaceAlpha); }
             catch (Throwable ignored) {}
             // Rounded small windows with depth: clip the task container and its
             // backing to the same radius and let SurfaceFlinger cast the shadow.
@@ -5742,7 +6484,8 @@ public final class MiStepHost {
                 try { XposedHelpers.callMethod(transaction, "setShadowRadius", leash, 0f); }
                 catch (Throwable ignored) {}
             }
-            XposedHelpers.callMethod(transaction, "show", background);
+            XposedHelpers.callMethod(transaction,
+                    workspaceAlpha > 0f ? "show" : "hide", background);
             XposedHelpers.callMethod(transaction, "apply");
             if (slot.index == SLOT_TOP) ensureTopStroke(slot, parent, width, height);
             slot.cellBackground = background;
@@ -5815,7 +6558,8 @@ public final class MiStepHost {
             catch (Throwable ignored) {}
             try { XposedHelpers.callMethod(transaction, "setShadowRadius", stroke, 0f); }
             catch (Throwable ignored) {}
-            XposedHelpers.callMethod(transaction, "show", stroke);
+            XposedHelpers.callMethod(transaction,
+                    workspaceAlpha > 0f ? "show" : "hide", stroke);
             XposedHelpers.callMethod(transaction, "apply");
             slot.topStroke = stroke;
             stroke = null;
@@ -6221,14 +6965,16 @@ public final class MiStepHost {
             return setKeyguardWindowHidden(true);
         }
         if (root == null || (scene != ACTIVE && scene != RESUMING)) return false;
+        // v1.0.40: lock keeps still too; unlock must not autoplay.
         keyguardLocked = true;
         retainedForLock = true;
         keyguardResumeIndex = scene == RESUMING && workspaceEntering ? 1 : -1;
         workspaceEntering = false;
         workspaceGeneration++;
-        android.animation.ValueAnimator previous = workspaceAnimator;
+        VsyncAnim.Handle previous = workspaceAnimator;
         workspaceAnimator = null;
         if (previous != null) previous.cancel();
+            fadePlan = null; fadeViewport = null;
         if (topBar != null) topBar.closeQuickAppPicker();
         MiStepClipboard.get(ctx).close();
         publishDesktopSideTasks();
@@ -6360,6 +7106,11 @@ public final class MiStepHost {
                 wallpaperBackdrop = bitmap;
                 log("wallpaper gaussian backdrop ready " + bitmap.getWidth() + "x" + bitmap.getHeight());
                 applyWallpaperBackdrops();
+                // Upgrade any flat-colour cell backing to the exact
+                // backdrop buffer now, not at the next heartbeat.
+                for (Slot slot : slots)
+                    if (slot.index > SLOT_MAIN && slot.occupied && !slot.parked)
+                        ensureCellBackground(slot);
             });
         }, "MiStepWallpaperBlur");
         loader.start();
@@ -6472,7 +7223,91 @@ public final class MiStepHost {
         });
     }
 
+    /**
+     * A1: hash of every input applyWallpaperBackdrops reads (directly or
+     * via positionFrameViews / refreshEmptyHintBackdrop /
+     * updateWorkspaceBackdropVisibility). Layout is immutable, so its
+     * identity (checked separately) covers all geometry it carries;
+     * screen size, alpha, pill fade, dark-mode tint, scene/epoch
+     * (entry/exit always rebuild), view identities, backing margins,
+     * frame/top-face/roll state and per-slot hint inputs are mixed in.
+     */
+    private long wallpaperBackdropKey() {
+        long[] state = {1469598103934665603L};
+        java.util.function.LongConsumer fold = value -> {
+            state[0] ^= value;
+            state[0] *= 1099511628211L;
+        };
+        Bitmap bmp = wallpaperBackdrop;
+        fold.accept(System.identityHashCode(bmp));
+        fold.accept(bmp == null ? 0 : bmp.isRecycled() ? 1 : 2);
+        fold.accept(bmp == null || bmp.isRecycled() ? 0
+                : ((long) bmp.getWidth() << 32) | bmp.getHeight());
+        fold.accept(System.identityHashCode(layout));
+        fold.accept(((long) screenW << 32) | (screenH & 0xffffffffL));
+        fold.accept(Float.floatToIntBits(workspaceAlpha));
+        fold.accept(Float.floatToIntBits(toolbarPillFade));
+        fold.accept(ctx.getResources().getConfiguration().uiMode & 48);
+        fold.accept(scene);
+        fold.accept(sceneEpoch);
+        fold.accept(CELL_SLOT_COUNT);
+        fold.accept(System.identityHashCode(root));
+        fold.accept(System.identityHashCode(globalBacking));
+        fold.accept(System.identityHashCode(toolbarPill));
+        fold.accept(System.identityHashCode(topBar));
+        fold.accept(System.identityHashCode(quickRailDock));
+        fold.accept(System.identityHashCode(topStripBacking));
+        fold.accept(System.identityHashCode(mainGapBacking));
+        fold.accept(topFace ? 1 : 0);
+        fold.accept(topRoll != null && topRoll.rolling() ? 1 : 0);
+        for (View frame : frameViews) fold.accept(System.identityHashCode(frame));
+        for (View backing : sideBackingViews)
+            fold.accept(System.identityHashCode(backing));
+        for (int i = 1; i < CELL_SLOT_COUNT; i++) {
+            View backing = sideBackingViews[i];
+            fold.accept(System.identityHashCode(backing));
+            if (backing != null
+                    && backing.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+                FrameLayout.LayoutParams bp =
+                        (FrameLayout.LayoutParams) backing.getLayoutParams();
+                fold.accept(((long) bp.leftMargin << 32) | (bp.topMargin & 0xffffffffL));
+            }
+        }
+        Slot upper = slots[SLOT_TOP];
+        if (upper != null) {
+            fold.accept(System.identityHashCode(upper.hint));
+            fold.accept(upper.occupied ? 1 : 0);
+            fold.accept(upper.hint != null
+                    && upper.hint.getBackground() instanceof StillDrawable ? 1 : 0);
+        }
+        for (int i = 1; i < slots.length; i++) {
+            if (i == SLOT_TOP) continue;
+            Slot slot = slots[i];
+            if (slot == null) { fold.accept(-1); continue; }
+            fold.accept(presentsSlot(slot) ? 1 : 0);
+            fold.accept(slot.still ? 1 : 0);
+            fold.accept(stillVisualHold(slot) ? 1 : 0);
+            fold.accept(slot.occupied ? 1 : 0);
+            fold.accept(slot.parked ? 1 : 0);
+            fold.accept(System.identityHashCode(slot.hint));
+            if (slot.rect != null)
+                for (int v : slot.rect) fold.accept(v);
+            else fold.accept(-2);
+        }
+        return state[0];
+    }
+
     private void applyWallpaperBackdrops() {
+        // A1: heartbeat ensureCellBackground used to rebuild every
+        // wallpaper drawable before its own cache check. Skip only
+        // when every input is unchanged; wallpaper swap, geometry,
+        // alpha and scene transitions all change the key (entry
+        // prearm included) and rebuild exactly as before.
+        long backdropKey = wallpaperBackdropKey();
+        if (wallpaperBackdropApplied
+                && wallpaperBackdropAppliedBitmap == wallpaperBackdrop
+                && wallpaperBackdropAppliedLayout == layout
+                && wallpaperBackdropAppliedKey == backdropKey) return;
         if (root != null && layout != null) {
             if (layout.tabletLandscape) {
                 if (mainGapBacking == null) {
@@ -6508,7 +7343,10 @@ public final class MiStepHost {
             }
         }
         updateWorkspaceBackdropVisibility();
-        if (wallpaperBackdrop == null || wallpaperBackdrop.isRecycled() || layout == null) return;
+        if (wallpaperBackdrop == null || wallpaperBackdrop.isRecycled() || layout == null) {
+            recordWallpaperBackdropApplied(backdropKey);
+            return;
+        }
         if (globalBacking != null && !layout.tabletLandscape) {
             WallpaperCropDrawable global = new WallpaperCropDrawable(wallpaperBackdrop,
                     screenW, screenH, 0, 0,
@@ -6524,7 +7362,7 @@ public final class MiStepHost {
             toolbarPill.setBackground(HyperOsStyle.pillGlass(
                     RenderGeometry.radius(RenderGeometry.PILL_RADIUS, screenW),
                     RenderGeometry.strokeWidth(screenW)));
-            toolbarPill.setAlpha(workspaceAlpha);
+            toolbarPill.setAlpha(workspaceAlpha * toolbarPillFade);
         }
         positionFrameViews();
         if (mainGapBacking != null) {
@@ -6550,7 +7388,8 @@ public final class MiStepHost {
                     0, 0, HyperOsStyle.topWallpaperTint(ctx)));
         }
         Slot upper=slots[SLOT_TOP];
-        if(upper!=null && upper.hint!=null && !upper.occupied && !layout.tabletLandscape) {
+        if(upper!=null && upper.hint!=null && !upper.occupied && !layout.tabletLandscape
+                && !(upper.hint.getBackground() instanceof StillDrawable)) {
             int[] top = RenderGeometry.topBounds(screenW, screenH);
             // Hint lives inside topTaskPane, which already sits on the top
             // bounds: fill the pane, do not offset by the bounds again.
@@ -6578,10 +7417,19 @@ public final class MiStepHost {
             if (slot != null && presentsSlot(slot)) refreshEmptyHintBackdrop(slot);
         }
         updateWorkspaceBackdropVisibility();
+        recordWallpaperBackdropApplied(backdropKey);
+    }
+
+    private void recordWallpaperBackdropApplied(long backdropKey) {
+        wallpaperBackdropAppliedBitmap = wallpaperBackdrop;
+        wallpaperBackdropAppliedLayout = layout;
+        wallpaperBackdropAppliedKey = backdropKey;
+        wallpaperBackdropApplied = true;
     }
 
     /** Empty rows, including newly freed task owners, must match the wallpaper in the transition. */
     private void refreshEmptyHintBackdrop(Slot slot) {
+        if (slot.still || stillVisualHold(slot)) return;
         if (slot.hint == null || slot.rect == null || (slot.occupied && !slot.parked)) return;
         // Empty cell/top window: same glass block as occupied windows.
         if (layout != null && !layout.tabletLandscape) {
@@ -6695,12 +7543,15 @@ public final class MiStepHost {
                     if (SystemClock.uptimeMillis() > binding.getLong("deadline", 0L)) {
                         log("desktop host route expired without changing task=" + taskId); return;
                     }
-                    if (scene == SUSPENDING || transferBusy || promotion != null || slot.promoting || slot.launching
-                            || sideCompacting || sideDesktopRevealing || sideDismiss != null) {
-                        main.postDelayed(() -> preannounceDesktopLaunch(binding), 32L);
-                    } else if (retainedRoute) {
+                    if (retainedRoute) {
+                        // v1.0.62: release queue serializes behind a
+                        // busy transfer; the 32ms retry loop used to
+                        // expire at the binding deadline and drop it.
                         log("desktop launch preannounced retained task=" + taskId + " slot=" + slot.index);
                         releaseRetainedTaskToMain(slot);
+                    } else if (scene == SUSPENDING || transferBusy || promotion != null || slot.promoting || slot.launching
+                            || sideCompacting || sideDesktopRevealing || sideDismiss != null) {
+                        main.postDelayed(() -> preannounceDesktopLaunch(binding), 32L);
                     } else if (slot.windowMode == 6 && mayWriteSideSurface(slot)) {
                         if (sideScrolling && slot.sideRow >= 0 && !sideRowInPlace(slot)) {
                             revealSideTaskForDesktop(slot, binding);
@@ -7632,7 +8483,15 @@ public final class MiStepHost {
         XposedHelpers.callMethod(tx, "reparent", sideViewport, host);
         XposedHelpers.callMethod(tx, "setLayer", sideViewport, -2);
         XposedHelpers.callMethod(tx, "setWindowCrop", sideViewport, crop);
+        // v1.0.61: ungated show resurrected the whole side subtree after
+        // exit (surfaceCreated callback / relayout while SUSPENDED).
+        if (scene == SUSPENDED || scene == SUSPENDING) {
+            XposedHelpers.callMethod(tx, "setAlpha", sideViewport, 0f);
+            XposedHelpers.callMethod(tx, "hide", sideViewport);
+            return;
+        }
         if (retainedResumeStaging()) XposedHelpers.callMethod(tx, "setAlpha", sideViewport, 0f);
+        else XposedHelpers.callMethod(tx, "setAlpha", sideViewport, 1f);
         XposedHelpers.callMethod(tx, "show", sideViewport);
     }
 
@@ -7788,8 +8647,8 @@ public final class MiStepHost {
         }
         android.animation.ValueAnimator animation = android.animation.ValueAnimator.ofFloat(0f, 1f);
         sideScrollAnimator = animation;
-        animation.setDuration(240L);
-        animation.setInterpolator(new android.view.animation.PathInterpolator(.22f, .7f, .12f, 1f));
+        animation.setDuration(LiveSwapGeometry.ANIM_MS);
+        animation.setInterpolator(fraction -> (float) LiveSwapGeometry.slideEasing(fraction));
         animation.addUpdateListener(frame -> {
             if (sideScrollAnimator != animation || root != host || sceneEpoch != epoch) return;
             sideCompactionProgress = (float) frame.getAnimatedValue();
@@ -7951,12 +8810,18 @@ public final class MiStepHost {
      */
     private void setMainSide(boolean right) {
         if (layout != null && mainOnRight == right) return;
+        // v1.0.50: re-ban still apps BEFORE the swap revives their
+        // lifecycle; scheduled passes alone raced the revive and
+        // let sound leak briefly during the page swap.
+        for (Slot slot : slots) if (slot != null && slot.still)
+            suppressStill(slot, "main-side-swap-pre");
         try {
             applyMainLayout(makeAdaptiveLayout(right));
             // Reopening from the opposite corner prepares Host geometry first.
             // The entry frame gate owns its animated zoom; an early steady write
             // would shrink the real main task before the backdrop is drawable.
             if (root != null && scene == ACTIVE && !workspaceEntering) writeZoom(true);
+            scheduleAllStillSuppress("main-side-swap");
         } catch (Throwable error) {
             log("main side switch failed: " + error);
         }
@@ -8011,10 +8876,76 @@ public final class MiStepHost {
      *  after top-face/occupancy changes or a stale region eats touches. */
     private long lastTouchRegionRelayoutAt;
     private String lastTouchRegionSignature;
+    private long lastHostTouchInputKey;
+    private boolean hostTouchInputApplied;
+    private long lastHostTouchAppliedAt;
     private void refreshHostTouchRegion() { refreshHostTouchRegion(false); }
+
+    /**
+     * A2: hash of every input the insets listener (installHostTouchRegion)
+     * and updatePillGestureExclusion read: lock/screen, clipboard,
+     * preview/swap gates, layout identity (immutable geometry), screen
+     * size, measured pill band, root location/attach state, window
+     * params, top-face/roll and the occupied-top carve-out.
+     */
+    private long hostTouchInputKey() {
+        long[] state = {1469598103934665603L};
+        java.util.function.LongConsumer fold = value -> {
+            state[0] ^= value;
+            state[0] *= 1099511628211L;
+        };
+        fold.accept(keyguardLocked ? 1 : 0);
+        fold.accept(screenOn ? 1 : 0);
+        MiStepClipboard clipboard = MiStepClipboard.peek();
+        fold.accept(clipboard != null && clipboard.isOpen() ? 1 : 0);
+        fold.accept(swapPreview != null ? 1 : 0);
+        fold.accept(cellMovePreview != null ? 1 : 0);
+        fold.accept(liveSwapInputBlocked ? 1 : 0);
+        fold.accept(System.identityHashCode(layout));
+        fold.accept(((long) screenW << 32) | (screenH & 0xffffffffL));
+        fold.accept(System.identityHashCode(root));
+        fold.accept(root != null && root.isAttachedToWindow() ? 1 : 0);
+        fold.accept(root == null ? -1 : root.getVisibility());
+        if (layout != null && !layout.tabletLandscape) {
+            int[] pillTouch = pillTouchScreenBounds();
+            for (int v : pillTouch) fold.accept(v);
+            int[] rootLoc = new int[2];
+            if (root != null) root.getLocationOnScreen(rootLoc);
+            fold.accept(rootLoc[0]);
+            fold.accept(rootLoc[1]);
+        }
+        if (lp != null) {
+            fold.accept(Float.floatToIntBits(lp.alpha));
+            fold.accept(lp.flags);
+            fold.accept(lp.width);
+            fold.accept(lp.height);
+        }
+        fold.accept(topFace ? 1 : 0);
+        fold.accept(topRoll != null && topRoll.showingTask() ? 1 : 0);
+        Slot upper = slots[SLOT_TOP];
+        if (upper != null) {
+            fold.accept(upper.occupied ? 1 : 0);
+            fold.accept(upper.parked ? 1 : 0);
+            fold.accept(upper.still ? 1 : 0);
+            if (upper.rect != null)
+                for (int v : upper.rect) fold.accept(v);
+            else fold.accept(-2);
+        }
+        return state[0];
+    }
 
     private void refreshHostTouchRegion(boolean force) {
         if (root == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        // A2: heartbeat used to requestApplyInsets + updateViewLayout
+        // every 4s even when the region inputs were identical. Skip
+        // while unchanged, but reassert at least every 60s so an
+        // externally dropped region still self-heals; force (clipboard
+        // / still paths) always applies immediately as before.
+        long inputKey = hostTouchInputKey();
+        if (!force && hostTouchInputApplied
+                && inputKey == lastHostTouchInputKey
+                && now - lastHostTouchAppliedAt < 60000L) return;
         updatePillGestureExclusion();
         root.requestApplyInsets();
         // requestApplyInsets alone may not recompute internal insets when
@@ -8022,11 +8953,19 @@ public final class MiStepHost {
         // eats top-window touches. Force a relayout, throttled (clipboard
         // open/close bypasses the throttle: a stale region there either
         // starves the panel buttons or eats main-window touches).
-        long now = android.os.SystemClock.uptimeMillis();
+        boolean relaidOut = false;
         if (wm != null && lp != null && root.isAttachedToWindow()
                 && (force || now - lastTouchRegionRelayoutAt >= 400L)) {
             lastTouchRegionRelayoutAt = now;
-            try { wm.updateViewLayout(root, lp); } catch (Throwable ignored) {}
+            try { wm.updateViewLayout(root, lp); relaidOut = true; }
+            catch (Throwable ignored) {}
+        }
+        // Record only a delivered relayout: a throttled/failed pass
+        // must be retried by the next event/heartbeat, not deduped.
+        if (relaidOut) {
+            lastHostTouchInputKey = inputKey;
+            hostTouchInputApplied = true;
+            lastHostTouchAppliedAt = now;
         }
     }
 
@@ -8134,7 +9073,7 @@ public final class MiStepHost {
                         // (pane choosing / rolling / promoting) left the
                         // host eating every top touch whenever any flag
                         // lagged, and the region only recomputes on insets.
-                        if((topFace || (topRoll!=null && topRoll.showingTask())) && upper.occupied && !upper.parked && upper.rect!=null)
+                        if((topFace || (topRoll!=null && topRoll.showingTask())) && upper.occupied && !upper.parked && !upper.still && upper.rect!=null)
                             touchable.op(new Rect(upper.rect[0],upper.rect[1],upper.rect[2],upper.rect[3]),Region.Op.DIFFERENCE);
                     }
                     logTouchRegion(touchable);
@@ -8151,19 +9090,44 @@ public final class MiStepHost {
             if (slot.view == null) {
                 return;
             }
-            Method m = slot.view.getClass().getMethod("setObscuredTouchRegion", Region.class);
             // Only side cells exist. Their own scaled contents still use targeted injection.
-            Region arg = null;
+            // A2: resolve the target rect first and skip re-applying an
+            // identical region to the same view (scroll rows call this
+            // per row); reassert at least every 30s so an externally
+            // cleared region still self-heals. A6: cached Method.
+            Rect visible = null;
+            boolean full = false;
             if (liveSwapInputBlocked || (slot.sideRow >= 0 && !slot.sideShown)) {
-                arg = new Region(0, 0, screenW, screenH);
+                full = true;
             } else if (slot.index != SLOT_TOP && slot.rect != null) {
                 int[] rect = slot.rect;
-                Rect visible = new Rect(rect[0], rect[1], rect[2], rect[3]);
-                arg = slot.sideRow >= 0 && !clipToSideViewport(visible)
-                        ? new Region(0, 0, screenW, screenH) : new Region(visible);
+                visible = new Rect(rect[0], rect[1], rect[2], rect[3]);
+                if (slot.sideRow >= 0 && !clipToSideViewport(visible)) {
+                    full = true;
+                    visible = null;
+                }
             }
+            long key = full ? 1L ^ (((long) screenW << 32) | (screenH & 0xffffffffL))
+                    : visible == null ? 0L : 2L;
+            if (visible != null) {
+                key = key * 1099511628211L ^ visible.left;
+                key = key * 1099511628211L ^ visible.top;
+                key = key * 1099511628211L ^ visible.right;
+                key = key * 1099511628211L ^ visible.bottom;
+                key ^= ((long) screenW << 32) | (screenH & 0xffffffffL);
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            if (slot.touchRegionView == slot.view && slot.touchRegionKey == key
+                    && now - slot.touchRegionAppliedAt < 30000L) return;
+            Method m = obscuredTouchRegionMethod(slot.view.getClass());
+            Region arg = full ? new Region(0, 0, screenW, screenH)
+                    : visible == null ? null : new Region(visible);
             m.invoke(slot.view, arg);
+            slot.touchRegionView = slot.view;
+            slot.touchRegionKey = key;
+            slot.touchRegionAppliedAt = now;
         } catch (Throwable t) {
+            slot.touchRegionView = null;
             log("updateTouchRegion slot=" + slot.index + " failed: " + t);
         }
     }
@@ -8279,7 +9243,7 @@ public final class MiStepHost {
                 float dx = current ? e.getRawX() - down.getRawX() : 0;
                 float dy = current ? e.getRawY() - down.getRawY() : 0;
                 int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
-                boolean dismiss = current && acceptsSideDismiss(
+                boolean dismiss = current && !slot.still && acceptsSideDismiss(
                         slot, dismissUp, dx, dy, e.getEventTime() - down.getEventTime());
                 boolean tap = current && !slot.injecting && Math.abs(dx) <= slop && Math.abs(dy) <= slop;
                 recycleBuffered(slot);
@@ -8343,6 +9307,7 @@ public final class MiStepHost {
     }
 
     private void dismissSideToBackground(Slot slot) {
+        if (slot.still) return; // still: resume/close/drag only, no dismiss
         if (scene != ACTIVE || !screenOn || keyguardLocked || transferBusy || promotion != null
                 || cellMotion != null || !isActive(slot) || !slot.occupied || slot.carrier
                 || slot.parked || slot.frozen || slot.promoting || slot.launching || slot.closing
@@ -8484,130 +9449,166 @@ public final class MiStepHost {
         });
     }
 
+    private static final int BADGE_CLOSE = 0, BADGE_STILL = 1, BADGE_RESUME = 2;
+
+    /** Dual badges: right-top ✕ close (unchanged), left-top ❚❚ still / ▶ resume. */
     private void showCloseBadge(Slot slot) {
         hideCloseBadge(false);
         int[] rect = slot.index == SLOT_TOP && !layout.tabletLandscape
                 ? RenderGeometry.topBounds(screenW, screenH) : slot.rect;
         if (rect == null) return;
         float density = ctx.getResources().getDisplayMetrics().density;
-        int size = Math.round(36f * density);
-        // Badge center sits just inside the window's top-right corner.
-        int cx = rect[2] - Math.round(14f * density);
         int cy = rect[1] + Math.round(14f * density);
+        int closeCx = rect[2] - Math.round(14f * density);
+        int stillCx = rect[0] + Math.round(14f * density);
+        int leftKind = StillPolicy.leftBadgeAction(slot.still)
+                == StillPolicy.BADGE_RESUME_IN_PLACE ? BADGE_RESUME : BADGE_STILL;
         try {
-            FrameLayout badgeRoot = new FrameLayout(ctx);
-            badgeRoot.setClipChildren(false);
-            badgeRoot.setBackgroundColor(0x00000000);
-            View badge = new View(ctx) {
-                private final android.graphics.Paint fill = new android.graphics.Paint(
-                        android.graphics.Paint.ANTI_ALIAS_FLAG);
-                private final android.graphics.Paint ring = new android.graphics.Paint(
-                        android.graphics.Paint.ANTI_ALIAS_FLAG);
-                private final android.graphics.Paint cross = new android.graphics.Paint(
-                        android.graphics.Paint.ANTI_ALIAS_FLAG);
-                {
-                    fill.setColor(0x8C1E1E22);
-                    ring.setStyle(android.graphics.Paint.Style.STROKE);
-                    ring.setColor(0xCCFFFFFF);
-                    ring.setStrokeWidth(Math.max(1f, density));
-                    cross.setColor(0xFFFFFFFF);
-                    cross.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-                    cross.setStrokeWidth(2.2f * density);
-                }
-                @Override protected void onDraw(android.graphics.Canvas canvas) {
-                    float r = Math.min(getWidth(), getHeight()) / 2f;
-                    float c = r;
-                    canvas.drawCircle(c, c, r - ring.getStrokeWidth(), fill);
-                    canvas.drawCircle(c, c, r - ring.getStrokeWidth(), ring);
-                    float arm = r * 0.36f;
-                    canvas.drawLine(c - arm, c - arm, c + arm, c + arm, cross);
-                    canvas.drawLine(c + arm, c - arm, c - arm, c + arm, cross);
-                }
-            };
-            badge.setContentDescription("关闭应用");
-            FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(size, size);
-            badgeParams.leftMargin = cx - size / 2;
-            badgeParams.topMargin = cy - size / 2;
-            badgeParams.leftMargin = 0;
-            badgeParams.topMargin = 0;
-            badgeRoot.addView(badge, badgeParams);
-            // Window is only badge-sized (v1.0.28): a fullscreen badge
-            // window ate every touch while shown; outside touches now
-            // pass through and the timeout dismisses the badge.
-            badge.setOnTouchListener((v, event) -> {
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        v.animate().cancel();
-                        v.animate().scaleX(0.82f).scaleY(0.82f).alpha(0.85f)
-                                .setDuration(90L).start();
-                        return true;
-                    case MotionEvent.ACTION_UP: {
-                        boolean inside = event.getX() >= -size / 2f
-                                && event.getX() <= size * 1.5f
-                                && event.getY() >= -size / 2f
-                                && event.getY() <= size * 1.5f;
-                        if (inside) confirmCloseBadge();
-                        else {
-                            v.animate().scaleX(1f).scaleY(1f).alpha(1f)
-                                    .setDuration(120L).start();
-                            hideCloseBadge(true);
-                        }
-                        return true;
-                    }
-                    case MotionEvent.ACTION_CANCEL:
-                        v.animate().scaleX(1f).scaleY(1f).alpha(1f)
-                                .setDuration(120L).start();
-                        return true;
-                    default:
-                        return true;
-                }
-            });
-            WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                    size, size,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT);
-            params.gravity = Gravity.TOP | Gravity.START;
-            params.x = cx - size / 2;
-            params.y = cy - size / 2;
-            params.setTitle("MiStepCloseBadge");
-            params.windowAnimations = 0;
-            HostWindowPolicy.configure(params);
-            try { params.setFitInsetsTypes(0); } catch (Throwable ignored) {}
-            try {
-                params.layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-            } catch (Throwable ignored) {}
-            WindowManager windowManager =
-                    (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
-            windowManager.addView(badgeRoot, params);
-            closeBadgeRoot = badgeRoot;
-            closeBadgeView = badge;
+            View[] close = addBadgeWindow(closeCx, cy, BADGE_CLOSE);
+            View[] still = addBadgeWindow(stillCx, cy, leftKind);
+            if (close == null) return;
+            closeBadgeRoot = (FrameLayout) close[0];
+            closeBadgeView = close[1];
+            if (still != null) {
+                stillBadgeRoot = (FrameLayout) still[0];
+                stillBadgeView = still[1];
+            }
             closeBadgeSlot = slot;
             closeBadgeTaskId = slot.taskId;
             closeBadgeEpoch = slot.taskEpoch;
             closeBadgeToken = slot.taskToken;
             closeBadgeClosing = false;
-            // Pop in: scale + fade with a slight overshoot.
-            badge.setScaleX(0.3f);
-            badge.setScaleY(0.3f);
-            badge.setAlpha(0f);
-            badge.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(190L)
-                    .setInterpolator(new android.view.animation.OvershootInterpolator(1.6f))
-                    .start();
-            badge.performHapticFeedback(
+            for (View badge : new View[]{closeBadgeView, stillBadgeView}) {
+                if (badge == null) continue;
+                badge.setScaleX(0.3f);
+                badge.setScaleY(0.3f);
+                badge.setAlpha(0f);
+                badge.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(190L)
+                        .setInterpolator(new android.view.animation.OvershootInterpolator(1.6f))
+                        .start();
+            }
+            closeBadgeView.performHapticFeedback(
                     android.view.HapticFeedbackConstants.LONG_PRESS);
             main.removeCallbacks(closeBadgeTimeout);
             main.postDelayed(closeBadgeTimeout, CloseBadgeGesture.BADGE_TIMEOUT_MS);
-            log("close badge shown slot=" + slot.index + " task=" + slot.taskId
-                    + " pkg=" + slot.pkg);
+            log("dual badge shown slot=" + slot.index + " task=" + slot.taskId
+                    + " pkg=" + slot.pkg + " still=" + slot.still);
         } catch (Throwable error) {
-            log("close badge show failed: " + error);
+            log("dual badge show failed: " + error);
             hideCloseBadge(false);
         }
+    }
+
+    /** One badge-sized overlay window; outside touches pass through. */
+    private View[] addBadgeWindow(int cx, int cy, int kind) {
+        float density = ctx.getResources().getDisplayMetrics().density;
+        int size = Math.round(36f * density);
+        FrameLayout badgeRoot = new FrameLayout(ctx);
+        badgeRoot.setClipChildren(false);
+        badgeRoot.setBackgroundColor(0x00000000);
+        View badge = new View(ctx) {
+            private final android.graphics.Paint fill = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint ring = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Paint glyph = new android.graphics.Paint(
+                    android.graphics.Paint.ANTI_ALIAS_FLAG);
+            // A11: reused across draws; onDraw allocates nothing.
+            private final android.graphics.Path tri = new android.graphics.Path();
+            {
+                fill.setColor(0x8C1E1E22);
+                ring.setStyle(android.graphics.Paint.Style.STROKE);
+                ring.setColor(0xCCFFFFFF);
+                ring.setStrokeWidth(Math.max(1f, density));
+                glyph.setColor(0xFFFFFFFF);
+                glyph.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                glyph.setStrokeWidth(2.2f * density);
+            }
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                float r = Math.min(getWidth(), getHeight()) / 2f;
+                float c = r;
+                canvas.drawCircle(c, c, r - ring.getStrokeWidth(), fill);
+                canvas.drawCircle(c, c, r - ring.getStrokeWidth(), ring);
+                float arm = r * 0.36f;
+                if (kind == BADGE_CLOSE) {
+                    canvas.drawLine(c - arm, c - arm, c + arm, c + arm, glyph);
+                    canvas.drawLine(c + arm, c - arm, c - arm, c + arm, glyph);
+                } else if (kind == BADGE_STILL) {
+                    float bar = Math.max(2f * density, r * 0.16f);
+                    glyph.setStyle(android.graphics.Paint.Style.FILL);
+                    canvas.drawRoundRect(c - arm, c - arm, c - arm + bar, c + arm,
+                            bar / 2f, bar / 2f, glyph);
+                    canvas.drawRoundRect(c + arm - bar, c - arm, c + arm, c + arm,
+                            bar / 2f, bar / 2f, glyph);
+                } else {
+                    glyph.setStyle(android.graphics.Paint.Style.FILL);
+                    glyph.setColor(0xB3FFFFFF); // ▶ resume, semi-transparent
+                    tri.reset();
+                    tri.moveTo(c - arm * 0.7f, c - arm);
+                    tri.lineTo(c + arm, c);
+                    tri.lineTo(c - arm * 0.7f, c + arm);
+                    tri.close();
+                    canvas.drawPath(tri, glyph);
+                }
+            }
+        };
+        badge.setContentDescription(kind == BADGE_CLOSE ? "关闭应用"
+                : kind == BADGE_STILL ? "静止" : "继续播放");
+        FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(size, size);
+        badgeRoot.addView(badge, badgeParams);
+        badge.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    v.animate().cancel();
+                    v.animate().scaleX(0.82f).scaleY(0.82f).alpha(0.85f)
+                            .setDuration(90L).start();
+                    return true;
+                case MotionEvent.ACTION_UP: {
+                    boolean inside = event.getX() >= -size / 2f
+                            && event.getX() <= size * 1.5f
+                            && event.getY() >= -size / 2f
+                            && event.getY() <= size * 1.5f;
+                    if (inside) {
+                        if (kind == BADGE_CLOSE) confirmCloseBadge();
+                        else confirmStillBadge(kind == BADGE_RESUME);
+                    } else {
+                        v.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                                .setDuration(120L).start();
+                        hideCloseBadge(true);
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    v.animate().scaleX(1f).scaleY(1f).alpha(1f)
+                            .setDuration(120L).start();
+                    return true;
+                default:
+                    return true;
+            }
+        });
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                size, size,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = cx - size / 2;
+        params.y = cy - size / 2;
+        params.setTitle(kind == BADGE_CLOSE ? "MiStepCloseBadge" : "MiStepStillBadge");
+        params.windowAnimations = 0;
+        HostWindowPolicy.configure(params);
+        try { params.setFitInsetsTypes(0); } catch (Throwable ignored) {}
+        try {
+            params.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+        } catch (Throwable ignored) {}
+        WindowManager windowManager =
+                (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+        windowManager.addView(badgeRoot, params);
+        return new View[]{badgeRoot, badge};
     }
 
     private void onCloseBadgeTimeout() {
@@ -8621,12 +9622,21 @@ public final class MiStepHost {
         main.removeCallbacks(closeBadgeTimeout);
         FrameLayout badgeRoot = closeBadgeRoot;
         View badge = closeBadgeView;
+        FrameLayout stillRoot = stillBadgeRoot;
+        View stillBadge = stillBadgeView;
         closeBadgeRoot = null;
         closeBadgeView = null;
+        stillBadgeRoot = null;
+        stillBadgeView = null;
         closeBadgeSlot = null;
         closeBadgeTaskId = -1;
         closeBadgeToken = null;
         closeBadgeClosing = false;
+        hideBadgeWindow(badgeRoot, badge, animate);
+        hideBadgeWindow(stillRoot, stillBadge, animate);
+    }
+
+    private void hideBadgeWindow(FrameLayout badgeRoot, View badge, boolean animate) {
         if (badgeRoot == null) return;
         Runnable remove = () -> {
             try {
@@ -8639,11 +9649,9 @@ public final class MiStepHost {
             badge.animate().cancel();
             badge.animate().scaleX(0.3f).scaleY(0.3f).alpha(0f).setDuration(130L)
                     .withEndAction(remove).start();
-            // Never leak the window if the animator is interrupted.
             main.postDelayed(remove, 400L);
         } else remove.run();
     }
-
 
     /** Spy forwards top-window motion after its long press fired (pilfered). */
     static void onTopDragMotion(int action, float rawX, float rawY) {
@@ -8808,7 +9816,8 @@ public final class MiStepHost {
         int w = Math.max(1, Math.round((rect[2] - rect[0]) * 0.92f));
         int hgt = Math.max(1, Math.round((rect[3] - rect[1]) * 0.92f));
         android.widget.TextView ghost = new android.widget.TextView(ctx);
-        ghost.setText(slot.pkg == null ? "" : slot.pkg);
+        ghost.setText(displayLabel(slot.pkg)
+                + (slot.still ? " · 已静止" : ""));
         ghost.setTextColor(0xffffffff);
         ghost.setTextSize(13f);
         ghost.setGravity(android.view.Gravity.CENTER);
@@ -9037,6 +10046,7 @@ public final class MiStepHost {
 
     private void completeDragTransfer(Object token) {
         if (dragTransferToken == token) dragTransferToken = null;
+        sweepStillOrphans();
     }
 
     /** Roll the top face open (phone) before a top claim/swap chain. */
@@ -9077,6 +10087,24 @@ public final class MiStepHost {
         int plan = DragSwapPolicy.plan(source.index == SLOT_TOP, target.kind,
                 targetSlot != null && targetSlot.occupied,
                 slots[SLOT_TOP].occupied);
+        // Still follows the task: main resumes it, every small-window
+        // destination keeps it (records marked transferring so the
+        // return+adopt rebind does not drop them).
+        if (StillPolicy.carryForDragPlan(plan) == StillPolicy.CARRY_RESUME_TO_MAIN) {
+            if (source.still) resumeStill(source, true);
+        } else if (plan != DragSwapPolicy.PLAN_SIDE_SIDE) {
+            // Side<->side moves the Slot owner whole and never unhides;
+            // marking transferring there would strand the record.
+            markStillTransferring(source);
+            if (targetSlot != null) markStillTransferring(targetSlot);
+            markStillTransferring(slots[SLOT_TOP]);
+        }
+        if (StillPolicy.carryForDragPlan(plan) == StillPolicy.CARRY_KEEP_STILL) {
+            // Drag settle transactions can revive audio like re-entry.
+            scheduleStillSuppress(source, "drag-settle");
+            if (targetSlot != null) scheduleStillSuppress(targetSlot, "drag-settle");
+            scheduleStillSuppress(slots[SLOT_TOP], "drag-settle");
+        }
         switch (plan) {
             case DragSwapPolicy.PLAN_SIDE_SIDE:
                 dragSideSideSwap(source, targetSlot);
@@ -9452,6 +10480,691 @@ public final class MiStepHost {
         }, 320L);
     }
 
+    // ---------------------------------------------------------------- v1.0.39 静止
+
+    private void syncStillFlag(Slot slot) {
+        if (slot == null) return;
+        StillRecord record = slot.taskToken == null ? null
+                : stillByToken.get(slot.taskToken);
+        slot.still = record != null && record.taskId == slot.taskId;
+    }
+
+    private StillRecord stillRecord(Slot slot) {
+        if (slot == null || slot.taskToken == null) return null;
+        StillRecord record = stillByToken.get(slot.taskToken);
+        return record != null && record.taskId == slot.taskId ? record : null;
+    }
+
+    private boolean stillVisualHold(Slot slot) {
+        return slot != null && stillVisualSlot == slot && !slot.still
+                && stillVisualToken != null
+                && stillVisualToken.equals(slot.taskToken);
+    }
+
+    private void markStillTransferring(Slot slot) {
+        StillRecord record = stillRecord(slot);
+        if (record != null) {
+            record.transferring = true;
+            record.hiddenApplied = false;
+        }
+    }
+
+    /** Records whose task never landed back in a slot: unhide, drop. */
+    private void sweepStillOrphans() {
+        java.util.Iterator<java.util.Map.Entry<Object, StillRecord>> it =
+                stillByToken.entrySet().iterator();
+        while (it.hasNext()) {
+            java.util.Map.Entry<Object, StillRecord> entry = it.next();
+            StillRecord record = entry.getValue();
+            // v1.0.59: sweep every unbound record, not only
+            // transferring ones. A non-transferring orphan (slot
+            // rebound/cleared by another path) was owned forever by
+            // reconcile and its ban lease renewed by the exited
+            // heartbeat: permanent silence (Bilibili).
+            boolean bound = false;
+            for (Slot slot : slots)
+                if (slot.taskToken != null && slot.taskToken.equals(entry.getKey())
+                        && slot.taskId == record.taskId && slot.occupied) bound = true;
+            if (bound) continue;
+            it.remove();
+            requestStillUnmute(record);
+            setTaskHidden(entry.getKey(), false, "still-orphan-release");
+            if (record.snapshot != null && !record.snapshot.isRecycled())
+                record.snapshot.recycle();
+            log("still orphan released task=" + record.taskId + " pkg=" + record.pkg);
+        }
+    }
+
+    private boolean setTaskHidden(Object token, boolean hidden, String what) {
+        if (token == null) return false;
+        try {
+            Object wct = Class.forName("android.window.WindowContainerTransaction")
+                    .getDeclaredConstructor().newInstance();
+            XposedHelpers.callMethod(wct, "setHidden", token, hidden);
+            try { XposedHelpers.callMethod(wct, "setFocusable", token, !hidden); }
+            catch (Throwable ignored) {}
+            return applyWct(what, wct);
+        } catch (Throwable error) {
+            log(what + " failed: " + error);
+            return false;
+        }
+    }
+
+    private String appLabel(String pkg) {
+        if (pkg == null) return "";
+        try {
+            android.content.pm.ApplicationInfo info =
+                    ctx.getPackageManager().getApplicationInfo(pkg, 0);
+            CharSequence label = ctx.getPackageManager().getApplicationLabel(info);
+            return label == null ? pkg : label.toString();
+        } catch (Throwable ignored) {
+            return pkg;
+        }
+    }
+
+    /** Never show a raw package name in UI; fall back to a generic label. */
+    private String displayLabel(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return "当前应用";
+        String label = appLabel(pkg);
+        return label == null || label.isEmpty() || label.equals(pkg) ? "当前应用" : label;
+    }
+
+    /** Enumerate active sessions, match by package. Returns {wasPlaying, acted}. */
+    private boolean[] mediaSessionCommand(String pkg, boolean pause) {
+        boolean wasPlaying = false, acted = false;
+        if (pkg == null) return new boolean[]{false, false};
+        try {
+            MediaSessionManager manager = (MediaSessionManager)
+                    ctx.getSystemService(Context.MEDIA_SESSION_SERVICE);
+            if (manager == null) return new boolean[]{false, false};
+            java.util.List<MediaController> sessions = manager.getActiveSessions(null);
+            if (sessions == null) return new boolean[]{false, false};
+            for (MediaController controller : sessions) {
+                if (controller == null || !pkg.equals(controller.getPackageName()))
+                    continue;
+                PlaybackState state = controller.getPlaybackState();
+                int stateCode = state == null ? PlaybackState.STATE_NONE
+                        : state.getState();
+                boolean playing = stateCode == PlaybackState.STATE_PLAYING
+                        || stateCode == PlaybackState.STATE_BUFFERING;
+                long actions = state == null ? 0L : state.getActions();
+                if (pause) {
+                    if (playing) wasPlaying = true;
+                    if (StillPolicy.shouldPauseOnEnter(playing,
+                            (actions & PlaybackState.ACTION_PAUSE) != 0)) {
+                        controller.getTransportControls().pause();
+                        acted = true;
+                    }
+                } else if ((actions & PlaybackState.ACTION_PLAY) != 0) {
+                    controller.getTransportControls().play();
+                    acted = true;
+                }
+            }
+        } catch (Throwable error) {
+            // No session / no permission: backgrounding still stops most
+            // video; music without a reachable session is a known boundary.
+            log("still media " + (pause ? "pause" : "play") + " pkg=" + pkg
+                    + " unavailable: " + error);
+        }
+        return new boolean[]{wasPlaying, acted};
+    }
+
+    /** Left badge tap: enter still, or resume in place when already still. */
+    private void confirmStillBadge(boolean resume) {
+        Slot slot = closeBadgeSlot;
+        if (slot == null || closeBadgeClosing) return;
+        if (slot.taskEpoch != closeBadgeEpoch || slot.taskId != closeBadgeTaskId
+                || !java.util.Objects.equals(slot.taskToken, closeBadgeToken)
+                || !closeBadgeEligible(slot)) {
+            hideCloseBadge(true);
+            return;
+        }
+        hideCloseBadge(false);
+        if (resume) {
+            if (slot.still) resumeStill(slot, true);
+            return;
+        }
+        if (!StillPolicy.canEnter(slot.occupied, slot.carrier, slot.parked,
+                slot.frozen, slot.promoting, slot.launching, slot.closing,
+                slot.still)) return;
+        final int taskId = slot.taskId;
+        final Object token = slot.taskToken;
+        final long epoch = slot.taskEpoch;
+        final String pkg = slot.pkg;
+        final int[] rect = slot.index == SLOT_TOP && !layout.tabletLandscape
+                ? RenderGeometry.topBounds(screenW, screenH)
+                : slot.rect == null ? null : slot.rect.clone();
+        // Capture after the badges are gone, off the main thread; the
+        // snapshot is the still "face". Secure layers throw and fall
+        // back to frosted glass + app name.
+        Runnable capture = () -> {
+            Bitmap snapshot = null;
+            if (rect != null) {
+                try {
+                    snapshot = SwapPreview.captureRegion(ctx.getClassLoader(),
+                            screenW, screenH,
+                            new Rect(rect[0], rect[1], rect[2], rect[3]));
+                } catch (Throwable error) {
+                    log("still snapshot unavailable slot=" + slot.index
+                            + ": " + error);
+                }
+            }
+            final Bitmap shot = snapshot;
+            main.post(() -> enterStill(slot, taskId, token, epoch, pkg, shot));
+        };
+        // Let the badge windows detach so they are not in the snapshot.
+        main.postDelayed(() -> {
+            if (!executeOnShell(capture)) capture.run();
+        }, 90L);
+    }
+
+
+    // v1.0.42: per-uid audio suppression (StillAudio). Mute on enter,
+    // restore on every resume/drop/release/close path; persisted list
+    // lets a fresh host unmute stale entries after a SystemUI restart
+    // (AppOps fallback mode would otherwise persist muted forever).
+    private static final String STILL_MUTED_SETTING = "mistep_still_muted";
+    // v1.0.45: unmutes not yet confirmed by system_server. Persisted
+    // alongside owned mutes so a failed/lost restore is retried by
+    // reconciliation instead of being forgotten (Douyin stayed
+    // silent while Bilibili was fine: single-uid residue).
+    private final java.util.Map<Integer, String> pendingStillUnmute =
+            new java.util.HashMap<>();
+    private int stillUnmuteRetries;
+
+    private void requestStillMute(StillRecord record) {
+        // v1.0.49 ban-only lease mute: in-memory banned list only,
+        // no AppOps write (that persisted and stranded Douyin).
+        // Heartbeat re-sends every 4s to refresh the 16s server
+        // lease; if this host dies, server auto-unbans.
+        if (record == null) return;
+        if (record.uid <= 0) record.uid = uidOf(record.pkg);
+        if (!StillAudio.muteableUid(record.uid)) return;
+        record.audioMuteRequested = true;
+        persistStillMuted();
+        StillAudio.request(ctx, record.uid, record.pkg, true, code -> {
+            record.audioRoute = code;
+            // v1.0.50: keep audioMuteRequested on failure. Clearing
+            // it made reconcile treat the uid as unowned residue and
+            // force-unmute it, then re-suppress re-muted: brief
+            // sound on swap. Heartbeat retries the mute instead.
+            log("still audio suppressed state task=" + record.taskId
+                    + " pkg=" + record.pkg + " uid=" + record.uid
+                    + " route=" + code);
+        });
+    }
+
+    private void requestStillUnmute(StillRecord record) {
+        if (record == null) return;
+        record.audioMuteRequested = false;
+        if (record.uid <= 0) record.uid = uidOf(record.pkg);
+        persistStillMuted();
+        if (!StillAudio.muteableUid(record.uid)) return;
+        // Another still window of the same app keeps the mute; the
+        // last one out force-restores regardless of refcount pairing
+        // or a lost mute result (v1.0.45: Douyin stayed silent).
+        for (StillRecord other : stillByToken.values())
+            if (other != record && other.uid == record.uid
+                    && other.audioMuteRequested) return;
+        pendingStillUnmute.put(record.uid, record.pkg);
+        persistStillMuted();
+        StillAudio.request(ctx, record.uid, record.pkg, false, true, true, code -> {
+            if (code == StillAudio.RESULT_RESTORED) {
+                pendingStillUnmute.remove(record.uid);
+                persistStillMuted();
+            }
+            log("still audio restored state task=" + record.taskId
+                    + " pkg=" + record.pkg + " uid=" + record.uid
+                    + " route=" + code);
+        });
+    }
+
+    /**
+     * v1.0.45 residue reconciliation: any persisted muted uid that no
+     * live still record owns is force-restored (including the AppOps
+     * residue). Runs on host start and every workspace re-entry, so a
+     * leaked mute can never outlive one workspace visit.
+     */
+    private void reconcileStillMuted(String reason) {
+        if (!"retry".equals(reason)) stillUnmuteRetries = 0;
+        try {
+            java.util.Set<Integer> owned = new java.util.HashSet<>();
+            // v1.0.50: a live still record owns its uid regardless of
+            // the mute-request flag; reconcile must never force-unmute
+            // a still app (swap/re-entry brief-sound leak).
+            for (StillRecord record : stillByToken.values()) {
+                if (record.uid <= 0) record.uid = uidOf(record.pkg);
+                if (StillAudio.muteableUid(record.uid)) owned.add(record.uid);
+            }
+            pendingStillUnmute.keySet().removeAll(owned);
+            // v1.0.59: clear server-side banned/AppOps residue for
+            // every uid no live still record owns, including uids
+            // this host no longer remembers.
+            StillAudio.requestSweep(ctx, owned);
+            log("still audio reconcile sweep (" + reason + ") owned=" + owned);
+            String value = android.provider.Settings.Global.getString(
+                    ctx.getContentResolver(), STILL_MUTED_SETTING);
+            if (value != null && !value.isEmpty()) {
+                for (String entry : value.split(",")) {
+                    int split = entry.indexOf(':');
+                    if (split <= 0) continue;
+                    int uid = Integer.parseInt(entry.substring(0, split));
+                    if (!owned.contains(uid))
+                        pendingStillUnmute.put(uid, entry.substring(split + 1));
+                }
+            }
+            // v1.0.46: unconditional force-restore for every visible
+            // (non-still) workspace app. The banned-list residue is
+            // invisible to an AppOps probe and v1.0.45 could report a
+            // false RESTORED and drop the record, stranding Douyin
+            // silent. A visible app must always be audible; restoring
+            // an unmuted uid is a no-op server-side. Self-check log
+            // per slot so a diagnostic bundle shows uid/op/route.
+            try {
+                android.app.AppOpsManager appOps =
+                        ctx.getSystemService(android.app.AppOpsManager.class);
+                for (Slot slot : slots) {
+                    if (slot == null || slot.pkg == null) continue;
+                    int uid = uidOf(slot.pkg);
+                    int mode = -1;
+                    if (appOps != null && StillAudio.muteableUid(uid)) {
+                        try {
+                            mode = appOps.unsafeCheckOpNoThrow(
+                                    StillAudio.OPSTR_PLAY_AUDIO, uid, slot.pkg);
+                        } catch (Throwable ignored) {}
+                    }
+                    log("still audio selfcheck (" + reason + ") slot=" + slot.index
+                            + " pkg=" + slot.pkg + " uid=" + uid + " op=" + mode
+                            + " still=" + slot.still
+                            + " owned=" + owned.contains(uid));
+                    if (!StillAudio.muteableUid(uid)
+                            || owned.contains(uid)) continue;
+                    pendingStillUnmute.put(uid, slot.pkg);
+                }
+            } catch (Throwable probeError) {
+                log("still audio residue probe unavailable: " + probeError);
+            }
+            for (java.util.Map.Entry<Integer, String> entry
+                    : new java.util.ArrayList<>(pendingStillUnmute.entrySet())) {
+                if (owned.contains(entry.getKey())) continue;
+                int uid = entry.getKey();
+                String pkg = entry.getValue();
+                log("still audio residue restore (" + reason + ") uid=" + uid
+                        + " pkg=" + pkg);
+                StillAudio.request(ctx, uid, pkg, false, true, true, code -> {
+                    if (code == StillAudio.RESULT_RESTORED) {
+                        pendingStillUnmute.remove(uid);
+                        persistStillMuted();
+                    } else if (stillUnmuteRetries < 3) {
+                        // Broadcast may not have reached system_server
+                        // yet (bridge arms on first configureSurfaces).
+                        stillUnmuteRetries++;
+                        main.postDelayed(() -> reconcileStillMuted("retry"),
+                                1200L);
+                    }
+                    log("still audio residue restored uid=" + uid
+                            + " pkg=" + pkg + " route=" + code);
+                });
+            }
+            persistStillMuted();
+        } catch (Throwable error) {
+            log("still muted reconcile failed: " + error);
+        }
+    }
+
+    private void persistStillMuted() {
+        try {
+            StringBuilder value = new StringBuilder();
+            java.util.Set<Integer> written = new java.util.HashSet<>();
+            for (StillRecord record : stillByToken.values()) {
+                if (!record.audioMuteRequested || !written.add(record.uid)) continue;
+                if (value.length() > 0) value.append(',');
+                value.append(record.uid).append(':').append(record.pkg);
+            }
+            for (java.util.Map.Entry<Integer, String> entry
+                    : pendingStillUnmute.entrySet()) {
+                if (!written.add(entry.getKey())) continue;
+                if (value.length() > 0) value.append(',');
+                value.append(entry.getKey()).append(':').append(entry.getValue());
+            }
+            android.provider.Settings.Global.putString(ctx.getContentResolver(),
+                    STILL_MUTED_SETTING, value.toString());
+        } catch (Throwable error) {
+            log("still muted persist failed: " + error);
+        }
+    }
+
+    private void enterStill(Slot slot, int taskId, Object token, long epoch,
+                            String pkg, Bitmap snapshot) {
+        if (!isActive(slot) || scene != ACTIVE || slot.taskEpoch != epoch
+                || slot.taskId != taskId || !java.util.Objects.equals(slot.taskToken, token)
+                || !slot.occupied || slot.still || slot.promoting || slot.launching
+                || slot.closing || transferBusy || promotion != null) {
+            if (snapshot != null && !snapshot.isRecycled()) snapshot.recycle();
+            log("still enter aborted: binding changed slot=" + slot.index);
+            return;
+        }
+        StillRecord record = new StillRecord(taskId, pkg, appLabel(pkg));
+        record.uid = uidOf(pkg);
+        stillByToken.put(token, record);
+        requestStillMute(record);
+        boolean[] media = mediaSessionCommand(pkg, true);
+        record.wasPlaying = media[0];
+        record.pausedByUs = media[1];
+        record.snapshot = snapshot;
+        slot.still = true;
+        slot.taskVisible = false;
+        if (!setTaskHidden(token, true, "still-hide")) {
+            requestStillUnmute(record);
+            stillByToken.remove(token);
+            slot.still = false;
+            if (StillPolicy.shouldPlayOnResume(record.pausedByUs, record.wasPlaying))
+                mediaSessionCommand(pkg, false);
+            if (snapshot != null && !snapshot.isRecycled()) snapshot.recycle();
+            log("still enter failed: setHidden refused slot=" + slot.index);
+            updateHint(slot);
+            return;
+        }
+        record.hiddenApplied = true;
+        suppressStill(slot, "enter");
+        updateHint(slot);
+        updateTouchRegion(slot);
+        refreshHostTouchRegion(true);
+        log("still entered slot=" + slot.index + " task=" + taskId + " pkg=" + pkg
+                + " snapshot=" + (snapshot != null)
+                + " wasPlaying=" + record.wasPlaying
+                + " pausedByUs=" + record.pausedByUs);
+    }
+
+    /**
+     * Cancel still: unhide, play only a session we paused while playing,
+     * keep the snapshot covering until the first live frame lands.
+     */
+    private void resumeStill(Slot slot, boolean play) {
+        StillRecord record = stillRecord(slot);
+        if (record == null) { slot.still = false; return; }
+        stillByToken.remove(slot.taskToken);
+        slot.still = false;
+        requestStillUnmute(record);
+        final Object resumeController = slot.controller;
+        if (resumeController != null) executeOnShell(() -> {
+            try {
+                XposedHelpers.callMethod(transitions, "setTaskViewVisible",
+                        resumeController, true);
+            } catch (Throwable ignored) {}
+        });
+        setTaskHidden(slot.taskToken, false, "still-unhide");
+        if (play && StillPolicy.shouldPlayOnResume(
+                record.pausedByUs, record.wasPlaying))
+            mediaSessionCommand(record.pkg, false);
+        // Snapshot cover for ~300ms over the returning live surface.
+        stillVisualSlot = slot;
+        stillVisualToken = slot.taskToken;
+        if (record.drawable != null && slot.hint != null) {
+            slot.hint.setBackground(record.drawable);
+            slot.hint.setVisibility(View.VISIBLE);
+            slot.hint.setClickable(false);
+        }
+        final Object token = slot.taskToken;
+        final Bitmap snapshot = record.snapshot;
+        main.postDelayed(() -> {
+            if (stillVisualSlot == slot && java.util.Objects.equals(stillVisualToken, token)) {
+                stillVisualSlot = null;
+                stillVisualToken = null;
+                if (!slot.still) updateHint(slot);
+            }
+            if (snapshot != null && !snapshot.isRecycled()) snapshot.recycle();
+        }, 300L);
+        updateCellSurfaceVisibility(slot);
+        refreshHostTouchRegion(true);
+        log("still resumed slot=" + slot.index + " task=" + record.taskId
+                + " pkg=" + record.pkg + " play=" + play);
+    }
+
+    /** Recovery only: unhide everything, never play, drop all records. */
+    private void releaseAllStill(String reason) {
+        if (stillByToken.isEmpty()) return;
+        for (java.util.Map.Entry<Object, StillRecord> entry
+                : new java.util.ArrayList<>(stillByToken.entrySet())) {
+            requestStillUnmute(entry.getValue());
+            setTaskHidden(entry.getKey(), false, "still-release");
+            Bitmap snapshot = entry.getValue().snapshot;
+            if (snapshot != null && !snapshot.isRecycled()) snapshot.recycle();
+            log("still released (" + reason + ") task=" + entry.getValue().taskId
+                    + " pkg=" + entry.getValue().pkg);
+        }
+        stillByToken.clear();
+        stillVisualSlot = null;
+        stillVisualToken = null;
+        for (Slot slot : slots) {
+            if (slot.still) {
+                slot.still = false;
+                updateHint(slot);
+            }
+        }
+        refreshHostTouchRegion(true);
+    }
+
+    /**
+     * Drop one still record for good (binding truly gone): unhide in
+     * the background, never play. Prevents a hidden-task orphan when a
+     * transfer/adoption recovery path abandons the slot.
+     */
+    private void dropStillRecord(Object token, String reason) {
+        if (token == null) return;
+        StillRecord record = stillByToken.remove(token);
+        if (record == null) return;
+        requestStillUnmute(record);
+        setTaskHidden(token, false, "still-drop-" + reason);
+        if (record.snapshot != null && !record.snapshot.isRecycled())
+            record.snapshot.recycle();
+        log("still dropped (" + reason + ") task=" + record.taskId
+                + " pkg=" + record.pkg);
+    }
+
+    /** Re-hide after a transfer rebind settles (adoption needs visible). */
+    private void scheduleStillReapply(Slot slot, int attempt) {
+        final Object token = slot.taskToken;
+        final int taskId = slot.taskId;
+        main.postDelayed(() -> {
+            StillRecord record = stillRecord(slot);
+            if (record == null || !java.util.Objects.equals(slot.taskToken, token)
+                    || slot.taskId != taskId
+                    || (scene != ACTIVE && scene != RESUMING)) return;
+            if (slot.promoting || slot.launching || transferBusy || promotion != null
+                    || !slot.occupied) {
+                if (attempt < 12) scheduleStillReapply(slot, attempt + 1);
+                return;
+            }
+            // Adoption/re-entry may have revived audio even when the
+            // hidden flag was already applied: always re-suppress.
+            suppressStill(slot, "reapply");
+            scheduleStillSuppress(slot, "reapply-settle");
+            updateHint(slot);
+            updateTouchRegion(slot);
+            refreshHostTouchRegion(true);
+        }, attempt == 0 ? 420L : 350L);
+    }
+
+    /**
+     * v1.0.41: actively re-silence a still task. The system revives the
+     * hidden task's lifecycle when the workspace re-enters (root GONE ->
+     * VISIBLE re-shows TaskViews) and on left/right layout swaps, even
+     * though no code unhides it: the snapshot kept the picture frozen
+     * while Douyin autoplayed audio. Re-hide + TaskView invisible +
+     * re-pause the session, repeated on delayed passes to catch late
+     * system revives. Only an explicit user resume stops this.
+     */
+    private void suppressStill(Slot slot, String reason) {
+        StillRecord record = stillRecord(slot);
+        if (record == null || !StillPolicy.shouldReSuppress(slot.still, false)) return;
+        requestStillMute(record);
+        boolean[] media = mediaSessionCommand(record.pkg, true);
+        if (media[1]) { record.pausedByUs = true; record.wasPlaying = true; }
+        if (setTaskHidden(slot.taskToken, true, "still-resuppress-" + reason)) {
+            record.hiddenApplied = true;
+            record.transferring = false;
+        }
+        slot.taskVisible = false;
+        final Object controller = slot.controller;
+        if (controller != null) executeOnShell(() -> {
+            try {
+                XposedHelpers.callMethod(transitions, "setTaskViewVisible",
+                        controller, false);
+            } catch (Throwable error) {
+                log("still TaskView hide failed slot=" + slot.index + ": " + error);
+            }
+        });
+        log("still re-suppressed slot=" + slot.index + " task=" + record.taskId
+                + " pkg=" + record.pkg + " reason=" + reason);
+    }
+
+    private void scheduleStillSuppress(Slot slot, String reason) {
+        if (slot == null || stillRecord(slot) == null) return;
+        final Object token = slot.taskToken;
+        final int taskId = slot.taskId;
+        for (long delay : StillPolicy.RE_SUPPRESS_DELAYS_MS) {
+            main.postDelayed(() -> {
+                if (stillRecord(slot) != null
+                        && java.util.Objects.equals(slot.taskToken, token)
+                        && slot.taskId == taskId)
+                    suppressStill(slot, reason);
+            }, delay);
+        }
+    }
+
+    /**
+     * v1.0.52: synchronous pre-suppress of every still app. Re-entry
+     * used to suppress only in completeWorkspaceResume, after the
+     * root was VISIBLE, surfaces pre-armed and the entry fade had
+     * run -- the system revived Douyin in that window and it leaked
+     * a burst on re-entry (swap leak was already fixed in v1.0.51).
+     * Callers invoke this before any reveal/layout/visibility work.
+     */
+    private void suppressAllStill(String reason) {
+        for (Slot slot : slots) if (slot != null && slot.still)
+            suppressStill(slot, reason);
+    }
+
+    private void scheduleAllStillSuppress(String reason) {
+        for (Slot slot : slots) if (slot != null && slot.still)
+            scheduleStillSuppress(slot, reason);
+    }
+
+    /** Snapshot/fallback cover on the slot hint (already rounded-clipped). */
+    private void applyStillHint(Slot slot) {
+        if (slot.hint == null) return;
+        StillRecord record = stillRecord(slot);
+        if (record != null) {
+            if (record.drawable == null)
+                record.drawable = new StillDrawable(record.snapshot, record.label,
+                        ctx.getResources().getDisplayMetrics().density);
+            slot.hint.setBackground(record.drawable);
+        }
+        if (slot.hint instanceof TextView) {
+            TextView label = (TextView) slot.hint;
+            label.setText(" ");
+            label.setTextColor(0x00000000);
+            label.setContentDescription("已静止，点按继续播放");
+        }
+        // Side: touches fall through to the slot (tap/long-press/drag).
+        // Top: host takes over (tap resumes into main); long-press and
+        // drag still arrive through the spy.
+        slot.hint.setClickable(slot.index == SLOT_TOP && slot.still);
+        slot.hint.setVisibility(View.VISIBLE);
+        LiveSwapVisualLease.writeAlpha(slot.hint,
+                taskCellsCovered && slot.index != SLOT_TOP ? 0f : workspaceAlpha);
+    }
+
+    /**
+     * v1.0.54 lite still cover (user: cut runtime cost): dimmed
+     * snapshot + ONLY a top-centre \u5df2\u9759\u6b62 pill. Centre \u25b6 player
+     * glyph and fallback label removed; long-press \u25b6/\u2715 badges are
+     * separate operation buttons and unchanged. No per-draw
+     * allocations (reused RectF, cached pill width).
+     */
+    private static final class StillDrawable extends android.graphics.drawable.Drawable {
+        private final Bitmap snapshot;
+        private final float density;
+        private int alpha = 255;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG
+                        | android.graphics.Paint.FILTER_BITMAP_FLAG);
+        private final android.graphics.Paint fill =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Paint text =
+                new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.RectF dst = new android.graphics.RectF();
+        private float pillW;
+
+        StillDrawable(Bitmap snapshot, String label, float density) {
+            this.snapshot = snapshot;
+            this.density = density;
+            text.setTextSize(12f * density);
+            text.setTextAlign(android.graphics.Paint.Align.CENTER);
+            pillW = text.measureText("已静止") + 18f * density;
+        }
+
+        @Override public void draw(android.graphics.Canvas canvas) {
+            Rect bounds = getBounds();
+            int w = bounds.width(), h = bounds.height();
+            if (w <= 0 || h <= 0) return;
+            int checkpoint = canvas.save();
+            canvas.clipRect(bounds);
+            if (snapshot != null && !snapshot.isRecycled()) {
+                // Center-crop: cell and top aspects differ after a swap.
+                float scale = Math.max(w / (float) snapshot.getWidth(),
+                        h / (float) snapshot.getHeight());
+                float dw = snapshot.getWidth() * scale;
+                float dh = snapshot.getHeight() * scale;
+                paint.setAlpha(alpha);
+                dst.set(bounds.left + (w - dw) / 2f, bounds.top + (h - dh) / 2f,
+                        bounds.left + (w + dw) / 2f, bounds.top + (h + dh) / 2f);
+                canvas.drawBitmap(snapshot, null, dst, paint);
+                fill.setColor(0x2E000000); // ~18% dim, reads as frozen
+                canvas.drawRect(bounds, fill);
+            } else {
+                fill.setColor(0xD92A2E33);
+                canvas.drawRect(bounds, fill);
+            }
+            // \u5df2\u9759\u6b62 pill, top-centre inside the rounded corner.
+            float pillH = 22f * density;
+            float pillLeft = bounds.centerX() - pillW / 2f;
+            float pillTop = bounds.top + 10f * density;
+            fill.setColor(0x8C1E1E22);
+            canvas.drawRoundRect(pillLeft, pillTop, pillLeft + pillW,
+                    pillTop + pillH, pillH / 2f, pillH / 2f, fill);
+            text.setColor(0xFFFFFFFF);
+            canvas.drawText("已静止", bounds.centerX(),
+                    pillTop + pillH / 2f + 4.2f * density, text);
+            canvas.restoreToCount(checkpoint);
+        }
+
+        @Override public void setAlpha(int alpha) {
+            if (this.alpha == alpha) return; // no needless redraw
+            this.alpha = alpha;
+            invalidateSelf();
+        }
+
+        @Override public void setColorFilter(android.graphics.ColorFilter colorFilter) {}
+
+        @Override public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+    }
+
+    /** Entry wedge prearm: exact backing + radius before the first frame. */
+    private void prearmEntrySurfaces() {
+        if (layout == null || root == null) return;
+        if (wallpaperBackdrop != null && !wallpaperBackdrop.isRecycled())
+            applyWallpaperBackdrops();
+        for (Slot slot : slots) {
+            if (slot.index <= SLOT_MAIN || !slot.occupied || slot.parked) continue;
+            ensureCellBackground(slot);
+            updateCellSurfaceVisibility(slot);
+        }
+    }
+
     /** Tap ✕: press bounce, then truly remove the task (kill process). */
     private void confirmCloseBadge() {
         Slot slot = closeBadgeSlot;
@@ -9490,6 +11203,9 @@ public final class MiStepHost {
     private void closeSlotTask(Slot slot, int taskId, Object token, long epoch, String pkg) {
         if (!isActive(slot) || slot.taskEpoch != epoch || slot.taskId != taskId
                 || !java.util.Objects.equals(slot.taskToken, token)) return;
+        // Closing a still task must restore its uid audio first: the
+        // AppOps fallback mode persists beyond the killed process.
+        requestStillUnmute(stillRecord(slot));
         // IActivityTaskManager.removeTask removes the task from recents
         // and kills its process: a true close, not a hand-back to the
         // background. The TaskView listener (onTaskRemovalStarted) then
@@ -9579,7 +11295,10 @@ public final class MiStepHost {
     // ---------------------------------------------------------------- 点击 / 交换
 
     private void onSlotTapped(int slotIndex) {
-        if(slotIndex==SLOT_TOP) { releaseTopTask(true,true,null); return; }
+        if(slotIndex==SLOT_TOP) {
+            if (slots[SLOT_TOP].still) resumeStill(slots[SLOT_TOP], true);
+            releaseTopTask(true,true,null); return;
+        }
         try {
             if (slotIndex <= SLOT_MAIN || slotIndex >= slots.length) {
                 return;
@@ -9604,6 +11323,7 @@ public final class MiStepHost {
                 captureMainIntoEmptySlot(slot);
                 return;
             }
+            if (slot.still) resumeStill(slot, true); // tap: cancel still, into main
             if (slotIndex == SLOT_MAIN) {
                 return;
             }
@@ -9725,7 +11445,9 @@ public final class MiStepHost {
         }
         statusBar.hideFor(ticket, () -> failPromotion(ticket, "collect status-bar lease expired"));
         LiveSwapGeometry.Task app = new LiveSwapGeometry.Task(task.id, task.token, width, height,
-                liveMainRect(geometry), liveCellRect(geometry, slot.index));
+                liveMainRect(geometry), liveCellRect(geometry, slot.index),
+                RenderGeometry.radius(RenderGeometry.CELL_RADIUS, width));
+        fadeToolbarPill(false);
         statusBar.runAfterHiddenFrame(ticket, () -> afterLiveHostFrame(ticket, () -> {
             if (!executeOnShell(() -> {
                 boolean accepted = false;
@@ -9836,6 +11558,7 @@ public final class MiStepHost {
             log("promote: task token not ready; keep cell" + slotIndex);
             return;
         }
+        if (cellSlot.still) resumeStill(cellSlot, true);
         final Promotion ticket = new Promotion(cellSlot, slots);
         MiStepClipboard.get(ctx).close();
         ticket.sceneEpoch = sceneEpoch;
@@ -9991,10 +11714,11 @@ public final class MiStepHost {
         log("live swap mode=" + options.swapMode + " mainRight=" + geometry.mainOnRight + " -> " + target.mainOnRight);
         final int width = screenW, height = screenH;
         final LiveTask first = ticket.previousMain;
+        float swapRadius = RenderGeometry.radius(RenderGeometry.CELL_RADIUS, width);
         LiveSwapGeometry.Task a = new LiveSwapGeometry.Task(first.id, first.token, width, height,
-                liveMainRect(geometry), liveCellRect(target, ticket.slot.index));
+                liveMainRect(geometry), liveCellRect(target, ticket.slot.index), swapRadius);
         LiveSwapGeometry.Task b = new LiveSwapGeometry.Task(ticket.taskId, ticket.token, width, height,
-                liveCellRect(geometry, ticket.slot.index), liveMainRect(target));
+                liveCellRect(geometry, ticket.slot.index), liveMainRect(target), swapRadius);
         final Object hostSurface;
         final java.util.List<LiveTaskSwapDriver.Peer> peers = new java.util.ArrayList<>();
         final Object[] cellBackgrounds = new Object[CELL_SLOT_COUNT - 1];
@@ -10012,14 +11736,22 @@ public final class MiStepHost {
                 if (!ordinaryRoot(peerInfo, 6))
                     throw new IllegalStateException("peer user or identity changed slot=" + i);
                 peers.add(new LiveTaskSwapDriver.Peer(new LiveSwapGeometry.Task(peer.taskId,
-                        peer.taskToken, width, height, liveCellRect(geometry, i), liveCellRect(target, i)),
-                        peer.controller, XposedHelpers.getIntField(peerInfo, "userId")));
+                        peer.taskToken, width, height, liveCellRect(geometry, i), liveCellRect(target, i),
+                        swapRadius),
+                        peer.controller, XposedHelpers.getIntField(peerInfo, "userId"),
+                        peer.still));
             }
             ticket.liveBackdrop = MiStepLiveBackdrop.create(hostSurface, wallpaperBackdrop, width, height,
                     // Include the main/side gap while its normal Host backing is hidden.
                     liveSideStrip(geometry), liveSideStrip(target),
                     canvas -> drawLiveEmptyHints(canvas, geometry, target, 0), MiStepHost::log);
         } catch (Throwable error) { failPromotion(ticket, "live flip Host preparation: " + error); return; }
+        // v1.0.51: re-ban + re-hide + re-pause still apps before the
+        // flip borrows their leashes, and keep suppressing through
+        // it; the swap WCT now also keeps still peers hidden.
+        for (Slot slot : slots) if (slot != null && slot.still)
+            suppressStill(slot, "live-swap-pre");
+        scheduleAllStillSuppress("live-swap");
         ticket.nativeSwap = true;
         ticket.nativeFlip = true;
         ticket.previousLayout = geometry;
@@ -10047,6 +11779,7 @@ public final class MiStepHost {
         }
         // Hold the full input region until the final Host draw. App gestures while
         // these tasks are borrowed can start another transition and overwrite their matrices.
+        fadeToolbarPill(false);
         statusBar.runAfterHiddenFrame(ticket, () -> afterLiveHostFrame(ticket, () -> {
             if (!externalPromotionCurrent(ticket) || layout != geometry) {
                 failPromotion(ticket, "live swap input frame scene changed");
@@ -10165,7 +11898,8 @@ public final class MiStepHost {
         }
         catch (Throwable error) { failPromotion(ticket, "live Home Host preparation: " + error); return; }
         LiveSwapGeometry.Task app = new LiveSwapGeometry.Task(ticket.taskId, ticket.token, width, height,
-                liveCellRect(geometry, ticket.slot.index), liveMainRect(geometry));
+                liveCellRect(geometry, ticket.slot.index), liveMainRect(geometry),
+                RenderGeometry.radius(RenderGeometry.CELL_RADIUS, width));
         final LiveSwapZoom.Zoom zoom = new LiveSwapZoom.Zoom(++zoomCommandGeneration,
                 geometry.mainScale, geometry.mainOffsetX, geometry.mainOffsetY);
         ticket.nativeSwap = true;
@@ -10178,6 +11912,7 @@ public final class MiStepHost {
         if (!setLiveSwapInputBlocked(true)) {
             failPromotion(ticket, "transition input window unavailable"); return;
         }
+        fadeToolbarPill(false);
         statusBar.runAfterHiddenFrame(ticket, () -> afterLiveHostFrame(ticket, () -> {
             if (!externalPromotionCurrent(ticket) || layout != geometry) {
                 failPromotion(ticket, "live Home input frame scene changed");
@@ -10215,7 +11950,7 @@ public final class MiStepHost {
                                 if (identity.matches(task) && ordinaryRoot(task, 6)) {
                                     sideRoots.add(new LiveTaskSwapDriver.SideRoot(identity.id,
                                             XposedHelpers.getIntField(task, "userId"),
-                                            identity.token, peer.controller));
+                                            identity.token, peer.controller, peer.still));
                                     break;
                                 }
                             }
@@ -10479,7 +12214,10 @@ public final class MiStepHost {
         if (result.rolesConfirmed && ticket.nativeFlip && pendingLiveZoom == null
                 && ticket.liveZoomGuardUntil > 0L && zoomAnimUntil == ticket.liveZoomGuardUntil) {
             zoomAnimUntil = 0L;
-            writeZoom(true);
+            // v1.0.51: no steady-zoom rewrite at settle. The live
+            // zoom commit already landed the target; rewriting it
+            // restarted WMS magnification for one frame (collective
+            // flash after the animation, user-observed).
         }
         Slot slot = ticket.slot;
         if (result.sideOwned) {
@@ -10566,16 +12304,60 @@ public final class MiStepHost {
         }
     }
 
+    /** v1.0.52: bottom toolbar pill fades out/in slowly, same
+     * 280ms settle curve as the end-of-animation redraw fade. */
+    private void fadeToolbarPill(boolean in) {
+        if (toolbarPill == null) return;
+        if (toolbarPillAnimator != null) toolbarPillAnimator.cancel();
+        final float from = toolbarPillFade;
+        final float to = in ? 1f : 0f;
+        toolbarPillAnimator = VsyncAnim.start(
+                in ? "toolbar-pill-fade-in" : "toolbar-pill-fade-out",
+                LiveSwapGeometry.ANIM_MS, null,
+                fraction -> {
+                    toolbarPillFade = from + (to - from)
+                            * LiveSwapGeometry.settleFadeAlpha(fraction);
+                    if (toolbarPill != null)
+                        toolbarPill.setAlpha(workspaceAlpha * toolbarPillFade);
+                },
+                () -> {
+                    toolbarPillFade = to;
+                    toolbarPillAnimator = null;
+                    if (toolbarPill != null)
+                        toolbarPill.setAlpha(workspaceAlpha * toolbarPillFade);
+                }, MiStepHost::log);
+    }
+
     private void restoreLiveSwapVisual(Promotion ticket) {
         LiveSwapVisualLease visual = ticket.liveVisual;
         ticket.liveVisual = null;
-        if (visual != null) visual.restore();
-        for (LiveSwapVisualLease peer : ticket.peerVisuals) peer.restore();
+        // v1.0.52: still snapshot placeholder armed while leases
+        // still hold alpha 0, then backing/hint fade back in slowly;
+        // instant restore popped as a flash.
+        for (Slot slot : slots) if (slot != null && slot.still) applyStillHint(slot);
+        if (visual != null) visual.fadeRestore();
+        for (LiveSwapVisualLease peer : ticket.peerVisuals) peer.fadeRestore();
+        fadeToolbarPill(true);
         ticket.peerVisuals.clear();
-        // Native ownership and the final logical bindings now agree. Reconcile
-        // once, after the replacement, rather than hiding between clear/bind.
-        for (Slot cell : slots) if (cell.index > SLOT_MAIN) updateCellSurfaceVisibility(cell);
-        if (root != null) { root.requestLayout(); root.invalidate(); }
+        // v1.0.51: settle without a collective redraw. Reconciling
+        // every cell + root.requestLayout/invalidate here repainted
+        // all cards one frame after the finish transaction (the
+        // end-of-animation collective flash; no rebound exists).
+        // Only the swapped slot's presentation changed; peers kept
+        // their final frame from the finish transaction. Backdrop
+        // closeAfterFrame invalidates for its own removal.
+        if (ticket.slot != null && ticket.slot.index > SLOT_MAIN)
+            updateCellSurfaceVisibility(ticket.slot);
+        // v1.0.53: do NOT alpha-reset the live cell at settle. It was
+        // visible through the whole slide; setAlpha(0)+fade-in made
+        // it blink out and back (the end flash). Keep steady alpha;
+        // only backing/hint/toolbar (hidden during slide) fade in.
+        if (ticket.slot != null && ticket.slot.view != null
+                && cellPresentationVisible(ticket.slot))
+            ticket.slot.view.setAlpha(workspaceAlpha);
+        // Still apps: confirm suppression once after settle.
+        for (Slot slot : slots) if (slot != null && slot.still)
+            suppressStill(slot, "live-swap-settled");
         if (ticket.liveBackdrop != null) {
             ticket.liveBackdrop.closeAfterFrame(root); ticket.liveBackdrop = null;
         }
@@ -10697,7 +12479,11 @@ public final class MiStepHost {
         Object token = ticket.token;
         XposedHelpers.callMethod(wct, "setWindowingMode", token, 0);
         XposedHelpers.callMethod(wct, "setBounds", token, new Rect());
-        XposedHelpers.callMethod(wct, "setHidden", token, false);
+        // A still task parked in the background stays hidden: unhiding
+        // here is the exit-tap sound burst. Front returns (explicit
+        // resume / desktop launch) unhide as before.
+        boolean keepStillHidden = ticket.background && stillRecord(ticket.slot) != null;
+        XposedHelpers.callMethod(wct, "setHidden", token, keepStillHidden);
         appendTaskViewExitOverrides(wct, ticket);
         XposedHelpers.callMethod(wct, "reorder", token, !ticket.background);
         // Side roots must remain above the opaque main task in WM's visibility traversal.
@@ -10840,6 +12626,12 @@ public final class MiStepHost {
                 XposedHelpers.callMethod(tx, "setWindowCrop", canonical,
                         new Rect(0, 0, screenW, screenH));
                 XposedHelpers.callMethod(tx, "setAlpha", canonical, 1f);
+                // v1.0.62: side cell corner/shadow must not ride the
+                // canonical leash into fullscreen.
+                try { XposedHelpers.callMethod(tx, "setCornerRadius", canonical, 0f); }
+                catch (Throwable ignored) {}
+                try { XposedHelpers.callMethod(tx, "setShadowRadius", canonical, 0f); }
+                catch (Throwable ignored) {}
                 XposedHelpers.callMethod(tx, ticket.background ? "hide" : "show", canonical);
                 ticket.handoffAttempted = true;
                 if (owner == TaskHandoffPolicy.Owner.OUR_CONTROLLER) {
@@ -10875,6 +12667,38 @@ public final class MiStepHost {
                 traceSwapEvent("after-native-handoff");
                 log("promote native handoff task=" + ticket.taskId + " owner="
                         + fallback.getClass().getName() + " parent=default-task-display-area");
+            } catch (Throwable handoffError) {
+                // v1.0.62 final fallback: once ownership may have
+                // moved (handoffAttempted), never leave the canonical
+                // leash alpha0/hidden/scaled/cropped. Front tasks show;
+                // background tasks stay hidden (still sound lease).
+                if (ticket.handoffAttempted && !ticket.handoffComplete) {
+                    Object rescue = null;
+                    try {
+                        rescue = Class.forName("android.view.SurfaceControl$Transaction")
+                                .getDeclaredConstructor().newInstance();
+                        XposedHelpers.callMethod(rescue, "setMatrix", canonical,
+                                1f, 0f, 0f, 1f);
+                        XposedHelpers.callMethod(rescue, "setPosition", canonical, 0f, 0f);
+                        XposedHelpers.callMethod(rescue, "setWindowCrop", canonical,
+                                new Rect(0, 0, screenW, screenH));
+                        XposedHelpers.callMethod(rescue, "setAlpha", canonical, 1f);
+                        try { XposedHelpers.callMethod(rescue, "setCornerRadius", canonical, 0f); }
+                        catch (Throwable ignored) {}
+                        try { XposedHelpers.callMethod(rescue, "setShadowRadius", canonical, 0f); }
+                        catch (Throwable ignored) {}
+                        XposedHelpers.callMethod(rescue,
+                                ticket.background ? "hide" : "show", canonical);
+                        XposedHelpers.callMethod(rescue, "apply");
+                        log("promote handoff fallback applied task=" + ticket.taskId
+                                + " background=" + ticket.background
+                                + " after: " + handoffError);
+                    } catch (Throwable rescueError) {
+                        log("promote handoff fallback failed task=" + ticket.taskId
+                                + ": " + rescueError + " after: " + handoffError);
+                    } finally { closeSurfaceObject(rescue, "close"); }
+                }
+                throw handoffError;
             } finally {
                 closeSurfaceObject(tx, "close");
                 // A completed native detach may leave an empty view if re-registration failed.
@@ -11150,6 +12974,18 @@ public final class MiStepHost {
     }
 
     private void clearSlot(Slot slot) {
+        if (slot.taskToken != null) {
+            StillRecord record = stillByToken.get(slot.taskToken);
+            if (record != null && record.transferring)
+                main.postDelayed(this::sweepStillOrphans, 3000L);
+            if (record != null && !record.transferring) {
+                requestStillUnmute(record);
+                stillByToken.remove(slot.taskToken);
+                if (record.snapshot != null && !record.snapshot.isRecycled())
+                    record.snapshot.recycle();
+            }
+        }
+        slot.still = false;
         if (closeBadgeSlot == slot) hideCloseBadge(false);
         if (closeBadgePressSlot == slot) cancelCloseBadgePress();
         if(slot.index==SLOT_TOP && topTaskState.owner()!=null) {
@@ -11291,6 +13127,8 @@ public final class MiStepHost {
         slot.windowState.slotIndex = slot.index;
         OwnedTask retained = ownedTasks.computeIfAbsent(token, ignored -> new OwnedTask(taskId, token));
         retained.recoveryController = slot.controller;
+        syncStillFlag(slot);
+        if (slot.still) scheduleStillReapply(slot, 0);
     }
 
     private static int windowModeOf(Object info) {
@@ -11400,21 +13238,165 @@ public final class MiStepHost {
     }
 
     private void releaseRetainedTaskToMain(Slot slot, boolean nativeAlreadyFullscreen) {
-        if (!retainedOnExit || scene != SUSPENDED || slot == null || !slot.occupied
-                || slot.parked || slot.promoting || transferBusy || slot.taskId < 0 || slot.taskToken == null) return;
-        int taskId = slot.taskId;
-        Object token = slot.taskToken;
+        // v1.0.62: queue instead of dropping when a transfer is busy
+        // or the exit fade is still running. Serial drain below runs
+        // one release at a time; identity is rechecked at start.
+        if (!retainedOnExit || (scene != SUSPENDED && scene != SUSPENDING)
+                || slot == null || !slot.occupied || slot.parked
+                || slot.taskId < 0 || slot.taskToken == null) return;
+        MiStepExitSweep.ReleaseQueue.Entry<Slot> entry;
+        if (retainedReleaseInFlight != null
+                && slot.taskToken.equals(retainedReleaseInFlight.token)) {
+            entry = retainedReleaseInFlight;
+            entry.nativeFullscreen |= nativeAlreadyFullscreen;
+        } else {
+            entry = pendingRetainedReleases.offer(slot, slot.index, slot.taskId,
+                    slot.taskToken, nativeAlreadyFullscreen);
+        }
+        if (entry == null) return;
+        if (entry.nativeFullscreen && entry.removedRows == null) {
+            // Already the desktop's visible app: take its sweep rows
+            // out now, not when its turn comes, or a delayed sweep
+            // hides it while it waits behind another transfer.
+            entry.removedRows = removeExitSweepRows(slot, entry.taskId, entry.token);
+            entry.sweepEpoch = exitSweepEpoch;
+        }
+        if (transferBusy || promotion != null || slot.promoting || scene != SUSPENDED
+                || pendingRetainedReleases.size() > 1)
+            log("retained release queued task=" + entry.taskId
+                    + " native=" + entry.nativeFullscreen
+                    + " queue=" + pendingRetainedReleases.size()
+                    + " transferBusy=" + transferBusy + " scene=" + scene);
+        drainRetainedReleases();
+    }
+
+    private void drainRetainedReleases() {
+        while (true) {
+            MiStepExitSweep.ReleaseQueue.Entry<Slot> entry =
+                    pendingRetainedReleases.peek();
+            if (entry == null) return;
+            Slot slot = entry.slot;
+            boolean identity = slot.occupied && !slot.parked
+                    && slot.taskId == entry.taskId
+                    && entry.token.equals(slot.taskToken);
+            if (!identity || !retainedOnExit
+                    || (scene != SUSPENDED && scene != SUSPENDING)) {
+                pendingRetainedReleases.poll();
+                restoreExitSweepRows(entry.removedRows, entry.sweepEpoch,
+                        "release-abandoned");
+                log("retained release abandoned task=" + entry.taskId
+                        + " identity=" + identity + " scene=" + scene);
+                continue;
+            }
+            if (scene != SUSPENDED || transferBusy || promotion != null
+                    || slot.promoting || retainedReleaseInFlight != null) {
+                scheduleRetainedReleaseDrain();
+                return;
+            }
+            pendingRetainedReleases.poll();
+            startRetainedRelease(entry);
+            return;
+        }
+    }
+
+    private void scheduleRetainedReleaseDrain() {
+        if (retainedReleaseDrainScheduled) return;
+        retainedReleaseDrainScheduled = true;
+        main.postDelayed(() -> {
+            retainedReleaseDrainScheduled = false;
+            MiStepExitSweep.ReleaseQueue.Entry<Slot> head =
+                    pendingRetainedReleases.peek();
+            if (head != null && ++head.attempts > 250) {
+                // ~30s blocked: give up loudly, rows back for ghost
+                // protection, next queued release still gets its turn.
+                pendingRetainedReleases.poll();
+                restoreExitSweepRows(head.removedRows, head.sweepEpoch,
+                        "release-timeout");
+                log("retained release timed out task=" + head.taskId
+                        + " transferBusy=" + transferBusy + " scene=" + scene);
+            }
+            drainRetainedReleases();
+        }, 120L);
+    }
+
+    private void startRetainedRelease(
+            MiStepExitSweep.ReleaseQueue.Entry<Slot> entry) {
+        Slot slot = entry.slot;
+        int taskId = entry.taskId;
+        Object token = entry.token;
+        retainedReleaseInFlight = entry;
         log("desktop opened retained task=" + taskId + "; keep it in the main area");
-        returnToSystem(slot, true, false, nativeAlreadyFullscreen, () -> {
+        // v1.0.61: still-suppressed TaskView stayed invisible through
+        // release (isVisible gate in handoff), leaving app unopenable.
+        // Desktop click is an explicit resume; audio lease untouched.
+        final Object releaseController = slot.controller;
+        if (releaseController != null) executeOnShell(() -> {
+            try {
+                XposedHelpers.callMethod(transitions, "setTaskViewVisible",
+                        releaseController, true);
+            } catch (Throwable ignored) {}
+        });
+        returnToSystem(slot, true, false, entry.nativeFullscreen, () -> {
+            if (retainedReleaseInFlight == entry) retainedReleaseInFlight = null;
             if (slot.taskId == taskId && token.equals(slot.taskToken)) clearSlot(slot);
             retainedOnExit = hasBoundTasks();
             log("desktop task released from hidden workspace id=" + taskId);
             publishDesktopSideTasks();
-        }, error -> log("desktop task remains bound after handoff failure id=" + taskId + ": " + error));
+            drainRetainedReleases();
+        }, error -> {
+            if (retainedReleaseInFlight == entry) retainedReleaseInFlight = null;
+            restoreExitSweepRows(entry.removedRows, entry.sweepEpoch,
+                    "release-failed");
+            log("desktop task remains bound after handoff failure id=" + taskId + ": " + error);
+            drainRetainedReleases();
+        });
     }
 
     private void finishExternalTopLaunch(Slot upper) {
-        if (scene != ACTIVE || promotion != null || transferBusy || upper.promoting) return;
+        if (scene != ACTIVE || upper == null || !upper.occupied
+                || upper.taskId < 0 || upper.taskToken == null) return;
+        // v1.0.62: native-fullscreen TOP release queues behind a busy
+        // transfer instead of being dropped.
+        if (promotion != null || transferBusy || upper.promoting
+                || retainedReleaseInFlight != null) {
+            if (pendingTopReleaseSlot != upper
+                    || pendingTopReleaseTaskId != upper.taskId
+                    || !upper.taskToken.equals(pendingTopReleaseToken)) {
+                pendingTopReleaseSlot = upper;
+                pendingTopReleaseTaskId = upper.taskId;
+                pendingTopReleaseToken = upper.taskToken;
+                pendingTopReleaseAttempts = 0;
+                log("native TOP release queued task=" + upper.taskId
+                        + " transferBusy=" + transferBusy);
+            }
+            if (!pendingTopReleaseScheduled) {
+                pendingTopReleaseScheduled = true;
+                main.postDelayed(() -> {
+                    pendingTopReleaseScheduled = false;
+                    Slot pending = pendingTopReleaseSlot;
+                    if (pending == null) return;
+                    if (scene != ACTIVE || !pending.occupied
+                            || pending.taskId != pendingTopReleaseTaskId
+                            || !java.util.Objects.equals(
+                                    pending.taskToken, pendingTopReleaseToken)
+                            || ++pendingTopReleaseAttempts > 250) {
+                        log("native TOP release abandoned task="
+                                + pendingTopReleaseTaskId + " scene=" + scene);
+                        pendingTopReleaseSlot = null;
+                        pendingTopReleaseToken = null;
+                        pendingTopReleaseTaskId = -1;
+                        return;
+                    }
+                    finishExternalTopLaunch(pending);
+                }, 120L);
+            }
+            return;
+        }
+        if (pendingTopReleaseSlot == upper) {
+            pendingTopReleaseSlot = null;
+            pendingTopReleaseToken = null;
+            pendingTopReleaseTaskId = -1;
+        }
         returnToSystem(upper, true, false, true, () -> {
             clearSlot(upper);
             if (topFace && topRoll != null) {
@@ -11422,9 +13404,11 @@ public final class MiStepHost {
                 topRollSettled(false);
             }
             finishPendingSuspend();
+            drainRetainedReleases();
         }, error -> {
             log("native TOP launch handback failed: " + error);
             finishPendingSuspend();
+            drainRetainedReleases();
         });
     }
 
@@ -11450,6 +13434,7 @@ public final class MiStepHost {
         long delay = Math.max(220L,
                 slot.modeGuardUntil - SystemClock.uptimeMillis() + 150L);
         main.postDelayed(() -> {
+            if (slot.still) return;
             if (!isActive(slot) || slot.taskId != taskId || slot.promoting
                     || slot.launching || slot.parked || !slot.occupied) return;
             if (slot.windowMode == 6) {
@@ -11463,6 +13448,7 @@ public final class MiStepHost {
     }
 
     private void repairSideWindowMode(Slot slot, int taskId) {
+        if (slot.still) return; // deliberately hidden; never repair visible
         if (!isActive(slot) || slot.taskId != taskId || slot.promoting
                 || slot.launching || slot.parked || !slot.modeAdmissionPending) return;
         long now = SystemClock.uptimeMillis();
@@ -11771,7 +13757,8 @@ public final class MiStepHost {
             if (retainedOnExit && (scene == SUSPENDING || scene == SUSPENDED) && running && mode == 1
                     && slot.occupied && taskId == slot.taskId && token != null
                     && token.equals(slot.taskToken)) {
-                if (scene == SUSPENDED) releaseRetainedTaskToMain(slot, true);
+                // Queues during SUSPENDING/transferBusy (v1.0.62).
+                releaseRetainedTaskToMain(slot, true);
                 return;
             }
             if(slotIndex==SLOT_TOP && mode==1 && slot.occupied && taskId==slot.taskId
@@ -11816,7 +13803,52 @@ public final class MiStepHost {
             if (running && slotIndex > SLOT_MAIN && mode == 6 && surfaceGeometryChanged) {
                 scheduleSideSurfaceRestore(slot, taskId, token, slot.taskEpoch, sceneEpoch);
             }
-            if (running && !visible) scheduleSideVisibilityRepair(slot);
+            // v1.0.69 external Activity arrival (call/fullscreen intent/
+            // bubble): focused mode-6 side/top/retained task whose
+            // topActivity just changed gets promoted/released instead
+            // of trapping the new page in the cell or hidden task.
+            String topActivity = null;
+            try {
+                ComponentName top = (ComponentName) XposedHelpers.getObjectField(info, "topActivity");
+                if (top != null) topActivity = top.flattenToShortString();
+            } catch (Throwable ignored) {}
+            boolean topChanged = topActivity != null && slot.lastTopActivity != null
+                    && !topActivity.equals(slot.lastTopActivity);
+            boolean hadPreviousTop = slot.lastTopActivity != null;
+            if (topActivity != null) slot.lastTopActivity = topActivity;
+            boolean focused = false;
+            try { focused = XposedHelpers.getBooleanField(info, "isFocused"); }
+            catch (Throwable ignored) {}
+            int incoming = slotIndex > SLOT_MAIN ? IncomingActivityPolicy.decide(
+                    scene == ACTIVE, retainedOnExit && scene == SUSPENDED,
+                    running, visible, focused, mode, topChanged, hadPreviousTop,
+                    slot.promoting || slot.launching || slot.parked || slot.frozen
+                            || slot.carrier || promotion != null || transferBusy)
+                    : IncomingActivityPolicy.NONE;
+            if (incoming == IncomingActivityPolicy.PROMOTE_TO_MAIN) {
+                log("incoming external activity promotes slot=" + slotIndex
+                        + " task=" + taskId + " top=" + topActivity + " still=" + slot.still);
+                swapWithMain(slotIndex);
+            } else if (incoming == IncomingActivityPolicy.RELEASE_RETAINED) {
+                log("incoming external activity releases retained slot=" + slotIndex
+                        + " task=" + taskId + " top=" + topActivity);
+                releaseRetainedTaskToMain(slot, true);
+            }
+            if (running && visible && slot.still && scene == ACTIVE
+                    && incoming == IncomingActivityPolicy.NONE
+                    && !slot.parked && !slot.promoting && mode == 6) {
+                // v1.0.51: a still task reporting visible mid-swap is
+                // the leak window; re-hide/re-pause immediately.
+                suppressStill(slot, "taskinfo-visible");
+            }
+            if (running && !visible && !slot.still) scheduleSideVisibilityRepair(slot);
+            if (running && mode == 1 && slot.still && scene == ACTIVE
+                    && !slot.parked && !slot.promoting) {
+                // External launch unhid the task itself; still is over.
+                // Parked/promoting mode-1 is our own exit parking (task
+                // kept hidden) and must never resume or play.
+                resumeStill(slot, true);
+            }
             if (running && mode == 1 && slotIndex > SLOT_MAIN
                     && !slot.promoting && !slot.launching && !slot.parked) {
                 if (slot.modeAdmissionPending) {
@@ -12150,6 +14182,7 @@ public final class MiStepHost {
     }
 
     private void scheduleSideVisibilityRepair(Slot slot, boolean warming) {
+        if (slot.still) return; // deliberately hidden; patrol must not repair
         if (!warming && !presentsSlot(slot)) return;
         if (!canRender(slot) || scene != ACTIVE || !screenOn || keyguardLocked
                 || slot.promoting || slot.launching
@@ -12182,6 +14215,7 @@ public final class MiStepHost {
                             .getDeclaredConstructor().newInstance();
                     int count = 0;
                     for (Slot side : slots) {
+                        if (side.still) continue;
                         if ((!presentsSlot(side) && (!warming || side != slot))
                                 || !canRender(side) || side.promoting || side.launching || side.frozen
                                 || !side.occupied || !controllerOwns(side, side.taskId, side.taskToken)) continue;
@@ -12200,7 +14234,7 @@ public final class MiStepHost {
                     boolean applied = applyWct("retain-side-order", wct);
                     if (applied) {
                         for (Slot side : slots) {
-                            if ((presentsSlot(side) || (warming && side == slot))
+                            if (!side.still && (presentsSlot(side) || (warming && side == slot))
                                     && canRender(side) && side.occupied && !side.promoting && !side.frozen
                                     && controllerOwns(side, side.taskId, side.taskToken))
                                 XposedHelpers.callMethod(transitions, "setTaskViewVisible", side.controller, true);
@@ -12224,6 +14258,10 @@ public final class MiStepHost {
             int count = 0;
             java.util.List<RenderBinding> frames = new java.util.ArrayList<>();
             for (Slot side : slots) {
+                if (side.still) {
+                    main.post(() -> scheduleStillSuppress(side, "reassert"));
+                    continue;
+                }
                 if (side.index <= SLOT_MAIN || !presentsSlot(side) || !canRender(side) || !side.occupied
                         || (side.index==SLOT_TOP && !topFace) || side.parked || side.promoting || side.launching || side.frozen
                         || side.controller == null
@@ -12502,28 +14540,85 @@ public final class MiStepHost {
         } catch (Throwable unavailable) { return false; }
     }
 
+    // A6 reflection caches, keyed by runtime class so different
+    // controller/view classes never share a member. Host lives for
+    // the SystemUI process lifetime; entries are framework/shell
+    // classes only. Concurrent: shell thread and main thread both
+    // resolve surface fields.
+    // Keyed by the Class object itself (not its name): same-named
+    // classes from different classloaders must never share a field.
+    // Optional.empty() remembers a miss; class shape is fixed.
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>,
+            java.util.concurrent.ConcurrentHashMap<String,
+                    java.util.Optional<Field>>> SURFACE_FIELD_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Method>
+            SURFACE_VALID_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Class<?>, Method>
+            OBSCURED_REGION_CACHE = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static Method obscuredTouchRegionMethod(Class<?> viewClass)
+            throws NoSuchMethodException {
+        Method cached = OBSCURED_REGION_CACHE.get(viewClass);
+        if (cached != null) return cached;
+        Method resolved = viewClass.getMethod("setObscuredTouchRegion", Region.class);
+        OBSCURED_REGION_CACHE.putIfAbsent(viewClass, resolved);
+        return resolved;
+    }
+
     /** 按字段名取 SurfaceControl（先本类后父类；取不到返回 null）。 */
     private static Object getSurfaceField(Object target, String name) {
         if (target == null) {
             return null;
         }
-        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
-            try {
-                Field f = c.getDeclaredField(name);
-                if (!"android.view.SurfaceControl".equals(f.getType().getName())) {
-                    continue;
+        java.util.concurrent.ConcurrentHashMap<String, java.util.Optional<Field>>
+                byName = SURFACE_FIELD_CACHE.computeIfAbsent(target.getClass(),
+                        ignored -> new java.util.concurrent.ConcurrentHashMap<>());
+        java.util.Optional<Field> cached = byName.get(name);
+        if (cached != null && !cached.isPresent()) return null;
+        Field field = cached == null ? null : cached.get();
+        if (field == null) {
+            for (Class<?> c = target.getClass(); c != null && c != Object.class;
+                    c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField(name);
+                    if (!"android.view.SurfaceControl".equals(f.getType().getName())) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    field = f;
+                    break;
+                } catch (NoSuchFieldException ignored) {
+                    // 继续往父类找
+                } catch (Throwable t) {
+                    return null;
                 }
-                f.setAccessible(true);
-                Object surface = f.get(target);
-                return surface != null && Boolean.TRUE.equals(
-                        XposedHelpers.callMethod(surface, "isValid")) ? surface : null;
-            } catch (NoSuchFieldException ignored) {
-                // 继续往父类找
-            } catch (Throwable t) {
-                return null;
             }
+            byName.putIfAbsent(name, java.util.Optional.ofNullable(field));
+            if (field == null) return null;
         }
-        return null;
+        try {
+            Object surface = field.get(target);
+            if (surface == null) return null;
+            Method isValid = SURFACE_VALID_CACHE.get(surface.getClass());
+            if (isValid == null) {
+                try {
+                    isValid = surface.getClass().getMethod("isValid");
+                    try { isValid.setAccessible(true); }
+                    catch (Throwable ignored) {}
+                } catch (NoSuchMethodException notPublic) {
+                    // ROM variant without a public isValid: keep the
+                    // original XposedHelpers lookup, uncached.
+                    return Boolean.TRUE.equals(
+                            XposedHelpers.callMethod(surface, "isValid"))
+                            ? surface : null;
+                }
+                SURFACE_VALID_CACHE.putIfAbsent(surface.getClass(), isValid);
+            }
+            return Boolean.TRUE.equals(isValid.invoke(surface)) ? surface : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private boolean applyWct(String what, Object wct) {
@@ -12591,11 +14686,51 @@ public final class MiStepHost {
         return null;
     }
 
+    // A5: rate-limit only known periodic (heartbeat-driven) log lines.
+    // Identical repeats inside 30s are counted and reported on the
+    // next emitted line; every other message (key events, failures)
+    // always passes through untouched.
+    private static final String[] PERIODIC_LOG_PREFIXES = {
+            "main corner radius=",
+            "cell reveal gate heartbeat",
+            "hotzone heartbeat",
+            "zoom trigger written:",
+            "still re-suppressed",
+            "still audio suppressed state",
+            "carrier reassert failed",
+            "updateTouchRegion slot=",
+    };
+    private static final java.util.concurrent.ConcurrentHashMap<String, long[]>
+            PERIODIC_LOG_STATE = new java.util.concurrent.ConcurrentHashMap<>();
+
     private static void log(String msg) {
-        try { RuntimeDiagnosticEvents.fromHostLog(msg); } catch(Throwable ignored) {}
-        android.util.Log.i(TAG, msg);
+        String emitted = msg;
+        for (String prefix : PERIODIC_LOG_PREFIXES) {
+            if (!msg.startsWith(prefix)) continue;
+            // "still re-suppressed" is a key event on event paths;
+            // only its heartbeat variant is periodic.
+            if (prefix.equals("still re-suppressed")
+                    && !msg.endsWith("reason=heartbeat")) break;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (PERIODIC_LOG_STATE.size() > 256) PERIODIC_LOG_STATE.clear();
+            long[] state = PERIODIC_LOG_STATE.computeIfAbsent(msg,
+                    ignored -> new long[]{0L, 0L});
+            synchronized (state) {
+                if (state[0] != 0L && now - state[0] < 30000L) {
+                    state[1]++;
+                    return;
+                }
+                if (state[1] > 0L)
+                    emitted = msg + " (+" + state[1] + " identical suppressed)";
+                state[0] = now;
+                state[1] = 0L;
+            }
+            break;
+        }
+        try { RuntimeDiagnosticEvents.fromHostLog(emitted); } catch(Throwable ignored) {}
+        android.util.Log.i(TAG, emitted);
         try {
-            XposedBridge.log(TAG + ": " + msg);
+            XposedBridge.log(TAG + ": " + emitted);
         } catch (Throwable ignored) {
             // 至少保留 logcat
         }
