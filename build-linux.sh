@@ -9,7 +9,7 @@ BT=$SDK/build-tools/37.0.0
 ANDROID=$SDK/platforms/android-34/android.jar
 XPOSED=libs/xposed-api-82.jar
 SRC=module/src/main
-KS=mistep-test.keystore
+KS=$HOME/workspace/mistep/mistep-test.keystore
 ALIAS=mistep
 # 固定钥匙：不存在才生成，密码存 signing.env(600) 复用
 if [ ! -f signing.env ]; then
@@ -38,7 +38,7 @@ $BT/aapt2 compile --dir $SRC/res -o build-linux/resources.zip
 mkdir -p build-linux/assets/mistep/licenses
 cp LICENSE THIRD_PARTY_NOTICES.md build-linux/assets/mistep/licenses/
 cp libs/licenses/* build-linux/assets/mistep/licenses/ 2>/dev/null || true
-printf 'MiStep-Glass 1.0.39 (maintained by weinianyi, based on JIUSIS/MiStep)\nPackage: com.jiusis.mistep\nSource: https://github.com/JIUSIS/MiStep\n' > build-linux/assets/mistep/licenses/SOURCE.txt
+printf 'MiStep-Glass 1.0.40 (maintained by weinianyi, based on JIUSIS/MiStep)\nPackage: com.jiusis.mistep\nSource: https://github.com/JIUSIS/MiStep\n' > build-linux/assets/mistep/licenses/SOURCE.txt
 $BT/aapt2 link -o build-linux/base.apk -I $ANDROID --manifest $SRC/AndroidManifest.xml \
   -A $SRC/assets --min-sdk-version 34 --target-sdk-version 37 build-linux/resources.zip
 jar --create --file build-linux/classes.jar -C build-linux/classes .
@@ -55,9 +55,10 @@ $BT/zipalign -f -P 16 4 build-linux/packed.apk build-linux/aligned.apk
 $BT/apksigner sign --ks "$KS" --ks-key-alias "$ALIAS" \
   --ks-pass "pass:$MISTEP_KS_PASS" --key-pass "pass:$MISTEP_KS_PASS" \
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled false \
-  --out dist/MiStep-Glass-1.0.39.apk build-linux/aligned.apk
-$BT/apksigner verify --verbose --print-certs dist/MiStep-Glass-1.0.39.apk
-$BT/zipalign -c -P 16 4 dist/MiStep-Glass-1.0.39.apk && echo "zipalign -P16 OK"
-$BT/aapt dump badging dist/MiStep-Glass-1.0.39.apk | head -3
-unzip -lv dist/MiStep-Glass-1.0.39.apk | grep -E 'classes.dex|libmistep|resources.arsc'
-md5sum dist/MiStep-Glass-1.0.39.apk; ls -l dist/MiStep-Glass-1.0.39.apk
+  --out dist/MiStep-Glass-1.0.40.apk build-linux/aligned.apk
+$BT/apksigner verify --verbose --print-certs dist/MiStep-Glass-1.0.40.apk
+$BT/zipalign -c -P 16 4 dist/MiStep-Glass-1.0.40.apk && echo "zipalign -P16 OK"
+$BT/aapt dump badging dist/MiStep-Glass-1.0.40.apk | head -3
+unzip -lv dist/MiStep-Glass-1.0.40.apk | grep -E 'classes.dex|libmistep|resources.arsc'
+cp dist/MiStep-Glass-1.0.40.apk ~/workspace/your_files/MiStep-Glass-v1.0.40-发布候选.apk
+md5sum ~/workspace/your_files/MiStep-Glass-v1.0.40-发布候选.apk; ls -l ~/workspace/your_files/MiStep-Glass-v1.0.40-发布候选.apk

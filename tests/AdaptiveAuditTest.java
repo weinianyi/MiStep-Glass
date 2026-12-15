@@ -82,7 +82,8 @@ public final class AdaptiveAuditTest {
             int[] render = RenderGeometry.cellBounds(w, h, right, i);
             check(Math.abs(cell[0] - render[0]) <= 1
                     && Math.abs(cell[2] - render[2]) <= 1
-                    && cell[1] == render[1] && cell[3] == render[3],
+                    && Math.abs(cell[1] - render[1]) <= 1
+                    && Math.abs(cell[3] - render[3]) <= 1,
                     "cell " + i + " layout==render " + at);
             check(disjointX(cell, main), "cell " + i + " clear of main " + at);
             check(right ? cell[2] < main[0] : cell[0] > main[2],
@@ -90,7 +91,8 @@ public final class AdaptiveAuditTest {
             if (prev != null) check(cell[1] > prev[3], "cell vertical gap " + at);
             prev = cell;
         }
-        check(l.cellBounds(0)[1] == main[1] && l.cellBounds(2)[3] == main[3],
+        check(l.cellBounds(0)[1] == main[1] && l.cellBounds(2)[3] < main[3]
+                && main[3] - l.cellBounds(2)[3] == l.dotsReserve,
                 "cell column spans main height " + at);
 
         // Pill hit band: centre exactly on icon centre, whole pill

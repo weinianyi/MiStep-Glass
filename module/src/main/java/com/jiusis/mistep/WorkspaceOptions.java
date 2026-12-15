@@ -16,7 +16,7 @@ final class WorkspaceOptions {
     private static final int KNOWN_BUTTONS = (1 << 19) - 1;
     static final WorkspaceOptions DEFAULT = new WorkspaceOptions(0, GROW_IN_PLACE, STATUS_BAR_INWARD);
     final int hiddenButtons, swapMode, entryGesture;
-    final boolean keepOnLock, scrollSideTasks;
+    final boolean keepOnLock, scrollSideTasks, lockHighRefresh;
 
     WorkspaceOptions(int hiddenButtons, int swapMode) {
         this(hiddenButtons, swapMode, STATUS_BAR_INWARD);
@@ -32,14 +32,21 @@ final class WorkspaceOptions {
 
     WorkspaceOptions(int hiddenButtons, int swapMode, int entryGesture, boolean keepOnLock,
             boolean scrollSideTasks) {
+        this(hiddenButtons, swapMode, entryGesture, keepOnLock, scrollSideTasks, true);
+    }
+
+    WorkspaceOptions(int hiddenButtons, int swapMode, int entryGesture, boolean keepOnLock,
+            boolean scrollSideTasks, boolean lockHighRefresh) {
         this.hiddenButtons = hiddenButtons & KNOWN_BUTTONS;
         this.swapMode = swapMode == FIXED_MAIN ? FIXED_MAIN : GROW_IN_PLACE;
         this.entryGesture = entryGesture == BOTTOM_CENTER_OUTWARD
                 ? BOTTOM_CENTER_OUTWARD : STATUS_BAR_INWARD;
         this.keepOnLock = keepOnLock;
-        // v1.0.38: infinite side windows removed; fixed side cells only.
-        // Ignore any stored value so upgraded installs land in fixed mode.
-        this.scrollSideTasks = false;
+        // v1.0.40 prototype: side column paging (max 3 pages x 3 cells,
+        // two-finger swipe) reuses the side-row chain; always on, stored
+        // value ignored. Single-finger side scrolling stays disabled.
+        this.scrollSideTasks = true;
+        this.lockHighRefresh = lockHighRefresh;
     }
 
     boolean visible(int button) {
@@ -50,20 +57,25 @@ final class WorkspaceOptions {
     WorkspaceOptions withVisible(int button, boolean visible) {
         visible(button);
         return new WorkspaceOptions(visible ? hiddenButtons & ~(1 << button)
-                : hiddenButtons | (1 << button), swapMode, entryGesture, keepOnLock, scrollSideTasks);
+                : hiddenButtons | (1 << button), swapMode, entryGesture, keepOnLock, scrollSideTasks, lockHighRefresh);
     }
 
     WorkspaceOptions withSwapMode(int mode) {
-        return new WorkspaceOptions(hiddenButtons, mode, entryGesture, keepOnLock, scrollSideTasks);
+        return new WorkspaceOptions(hiddenButtons, mode, entryGesture, keepOnLock, scrollSideTasks, lockHighRefresh);
     }
     WorkspaceOptions withEntryGesture(int mode) {
-        return new WorkspaceOptions(hiddenButtons, swapMode, mode, keepOnLock, scrollSideTasks);
+        return new WorkspaceOptions(hiddenButtons, swapMode, mode, keepOnLock, scrollSideTasks, lockHighRefresh);
     }
     WorkspaceOptions withKeepOnLock(boolean keep) {
-        return new WorkspaceOptions(hiddenButtons, swapMode, entryGesture, keep, scrollSideTasks);
+        return new WorkspaceOptions(hiddenButtons, swapMode, entryGesture, keep, scrollSideTasks, lockHighRefresh);
     }
     WorkspaceOptions withScrollSideTasks(boolean enabled) {
-        return new WorkspaceOptions(hiddenButtons, swapMode, entryGesture, keepOnLock, enabled);
+        return new WorkspaceOptions(hiddenButtons, swapMode, entryGesture, keepOnLock, enabled, lockHighRefresh);
+    }
+
+    WorkspaceOptions withLockHighRefresh(boolean enabled) {
+        return new WorkspaceOptions(hiddenButtons, swapMode, entryGesture, keepOnLock,
+                scrollSideTasks, enabled);
     }
 
     boolean mainOnRightAfterSwap(boolean currentRight) {

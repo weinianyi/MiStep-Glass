@@ -184,6 +184,59 @@ final class RuntimeLogController {
         return true;
     }
 
+    /** v1.0.52: persistent lock history (survives freeze/reboot) can
+     * be copied or shared without recording first. Read via su like
+     * the diagnostic bundle; only state-flag lines, no app content. */
+    void copyLockLog() { lockLog(false); }
+    void shareLockLog() { lockLog(true); }
+    private void lockLog(boolean share) {
+        if (busy()) return;
+        busy = true; status = "正在读取锁屏日志…"; changed.run();
+        worker.execute(() -> {
+            String text = "";
+            try {
+                Process process = new ProcessBuilder("su", "-c",
+                        "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/history.1.txt"
+                        + " /data/user_de/0/com.android.systemui/files/mistep-diagnostics/history.txt"
+                        + " /data/system/mistep-diagnostics/history.1.txt"
+                        + " /data/system/mistep-diagnostics/history.txt 2>/dev/null | tail -c 524288")
+                        .redirectErrorStream(true).start();
+                process.getOutputStream().close();
+                try (java.io.InputStreamReader reader = new java.io.InputStreamReader(
+                        process.getInputStream(), StandardCharsets.UTF_8)) {
+                    StringBuilder out = new StringBuilder();
+                    char[] chunk = new char[4096]; int n;
+                    while ((n = reader.read(chunk)) != -1) out.append(chunk, 0, n);
+                    text = out.toString();
+                }
+                process.waitFor(10, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Exception ignored) {}
+            String filtered = LockLogHistory.filterLockLines(text, 120000);
+            post(() -> {
+                busy = false;
+                if (filtered.isBlank()) {
+                    status = "没读到锁屏日志：请先在 KernelSU 给 Mi Step 授权超级用户，或锁屏解锁一次后再试。";
+                    toast("没读到锁屏日志");
+                } else if (share) {
+                    status = "锁屏日志已准备好（最近约7天）";
+                    Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_SUBJECT, "MiStep-Glass 锁屏日志")
+                            .putExtra(Intent.EXTRA_TEXT, filtered);
+                    try { activity.startActivity(Intent.createChooser(send, "分享锁屏日志")); }
+                    catch (Exception unavailable) { toast("没有可分享的应用"); }
+                } else {
+                    android.content.ClipboardManager clipboard = activity.getSystemService(
+                            android.content.ClipboardManager.class);
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText(
+                            "MiStep-Glass 锁屏日志", filtered));
+                    status = "锁屏日志已复制（最近约7天），可直接粘贴发送";
+                    toast("锁屏日志已复制");
+                }
+                changed.run();
+            });
+        });
+    }
+
     void close() { closed = true; worker.shutdown(); }
     private void failure(Exception error) {
         android.util.Log.e("MiStepDiagnostics","Collection failed",error);

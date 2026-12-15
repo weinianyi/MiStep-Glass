@@ -30,6 +30,16 @@ final class RenderGeometry {
     static final int MAIN_RADIUS = 50;
     // 侧边小窗列
     static final int CELL_WIDTH = 215, CELL_RADIUS = 46, CELL_GAP = 12;
+    // v1.0.41: side cells lift slightly; bottom strip holds page dots,
+    // top stays put so cells never cover the top panel.
+    static final int CELL_DOTS_RESERVE = 30;
+    static final int CELL_BOTTOM = MAIN_BOTTOM - CELL_DOTS_RESERVE;
+    // v1.0.42 wedge fix: dots reserve shortened cells but not their width,
+    // breaking the screen aspect (215x469 vs 920:2048) so the scaled task
+    // letterboxed inside the cell and corner wedges reappeared. Fit width
+    // to the new cell height (469*920/2048=211), centred in the column.
+    static final int CELL_WIDTH_FIT = 211;
+    static final int CELL_FIT_INSET = (CELL_WIDTH - CELL_WIDTH_FIT) / 2;
     // 顶窗横窗：与顶栏同宽同高同位（双指下滑前后完全一致）。
     static final int TOP_LEFT = PANEL_LEFT, TOP_TOP = PANEL_TOP,
             TOP_RIGHT = PANEL_RIGHT;
@@ -154,18 +164,23 @@ final class RenderGeometry {
         return new int[]{left, 0, right, bottom};
     }
 
-    /** 第 i 个侧边小窗（0..2），列在主窗对侧。 */
+    /** 第 i 个侧边小窗（0..2），列在主窗对侧。v1.0.43: equal cell
+     *  heights (remainder to dots strip), width derived from height at
+     *  exact screen aspect and centred in the column -- mirrors
+     *  MiStepLayout so layout==render and no letterbox wedge. */
     static int[] cellBounds(int w, int h, boolean mainOnRight, int i) {
         int margin = x(MAIN_MARGIN, w);
-        int cellW = x(CELL_WIDTH, w);
-        int left = mainOnRight ? margin : w - margin - cellW;
-        int top = y(MAIN_TOP, h), bottom = y(MAIN_BOTTOM, h);
+        int top = y(MAIN_TOP, h);
         int gap = y(CELL_GAP, h);
-        int usable = bottom - top - gap * 2;
-        int base = usable / 3, extra = usable % 3;
-        int cy = top;
-        for (int k = 0; k < i; k++) cy += base + (k < extra ? 1 : 0) + gap;
-        int ch = base + (i < extra ? 1 : 0);
+        int mainHeight = y(MAIN_BOTTOM, h) - top;
+        int usable = mainHeight - y(CELL_DOTS_RESERVE, h) - gap * 2;
+        int ch = usable / 3;
+        int columnWidth = x(CELL_WIDTH, w);
+        int cellW = Math.max(1, Math.min(columnWidth,
+                Math.round(ch * w / (float) h)));
+        int inset = (columnWidth - cellW) / 2;
+        int left = (mainOnRight ? margin : w - margin - columnWidth) + inset;
+        int cy = top + i * (ch + gap);
         return new int[]{left, cy, left + cellW, cy + ch};
     }
 }

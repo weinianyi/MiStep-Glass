@@ -30,6 +30,11 @@ public final class IncomingActivityPolicyTest {
         // Busy transfer/promotion: never fight the state machine.
         check(IncomingActivityPolicy.decide(true, false, true, true, true, 6, true, true, true)
                 == IncomingActivityPolicy.NONE, "busy ignored");
+        // Still cell is hidden (visible=false) yet external arrival promotes.
+        check(IncomingActivityPolicy.decide(true, false, true, false, true, 6, true, true, false, true)
+                == IncomingActivityPolicy.PROMOTE_TO_MAIN, "still external arrival promotes");
+        check(IncomingActivityPolicy.decide(true, false, true, false, false, 6, true, true, false, true)
+                == IncomingActivityPolicy.NONE, "still unfocused change ignored");
         System.out.println("IncomingActivityPolicy: " + checks + " checks passed");
     }
 }

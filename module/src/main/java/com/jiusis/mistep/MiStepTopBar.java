@@ -197,6 +197,12 @@ final class MiStepTopBar extends FrameLayout {
 
     void stepApp(int direction) { quickRail.stepAndLaunch(direction); }
 
+    /** v1.0.41: page indicator is dots under the side column; pill
+     *  keeps the brand word only, no page digits. */
+    void setSidePageLabel(String label) {
+        header.title.setText("Mi Step");
+    }
+
     /** Move the toolbar header to the bottom pill; app rail stays in the panel. */
     View detachHeader() {
         headerExternal = true;

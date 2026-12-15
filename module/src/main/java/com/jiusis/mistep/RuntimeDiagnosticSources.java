@@ -12,6 +12,8 @@ final class RuntimeDiagnosticSources {
         new Source("25-loaded-systemui.txt", "当前UI独立启动身份；兼容系统或应用UID", "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/loaded.txt"),
         new Source("26-events-server.txt", "server近期有界关键状态，跨熄屏；非原始输入", "cat /data/system/mistep-diagnostics/events.txt"),
         new Source("27-events-systemui.txt", "UI近期有界锁屏/缩放/恢复/错误事件", "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/events.txt"),
+        new Source("30-lock-history-server.txt", "server持久锁屏历史（跨进程/重启，约7天轮转）；卡死后重启也能看到上一轮", "cat /data/system/mistep-diagnostics/history.1.txt /data/system/mistep-diagnostics/history.txt 2>/dev/null | tail -c 262144"),
+        new Source("31-lock-history-systemui.txt", "UI持久锁屏历史（跨进程/重启，约7天轮转）；卡死后重启也能看到上一轮", "cat /data/user_de/0/com.android.systemui/files/mistep-diagnostics/history.1.txt /data/user_de/0/com.android.systemui/files/mistep-diagnostics/history.txt 2>/dev/null | tail -c 262144"),
         new Source("04-processes.txt", "本次启动/当前PID/APK版本；加载版须与模块marker交叉核对", """
                 set -e
                 date -u; date '+capturedEpoch=%s'

@@ -13,8 +13,10 @@ public final class LayoutOrientationTest {
         MiStepLayout left = MiStepLayout.of(1080, 2460, false);
         MiStepLayout right = MiStepLayout.of(1080, 2460, true);
 
-        check(left.mainX == left.marginX && left.cellX + left.cellWidth == 1080 - left.marginX, "left main/cell columns");
-        check(right.mainX + right.mainWidth == 1080 - right.marginX && right.cellX == right.marginX, "right main/cell columns");
+        check(left.mainX == left.marginX && left.cellX + left.cellWidth < 1080 - left.marginX
+                && left.cellX > left.mainX + left.mainWidth, "left main/cell columns fitted");
+        check(right.mainX + right.mainWidth == 1080 - right.marginX
+                && right.cellX - right.cellFitInset == right.marginX, "right main/cell columns");
         check(left.mainWidth == right.mainWidth, "main width is stable");
         check(left.cellWidth == right.cellWidth, "cell width is stable");
         check(left.topStrip == right.topStrip, "top strip is stable");
@@ -26,10 +28,11 @@ public final class LayoutOrientationTest {
         }
         int[] from = left.mainBounds();
         int[] to = right.cellBounds(0);
-        check(from[0] == left.marginX && to[0] == right.marginX, "shrinking window stays anchored at opposite edges");
+        check(from[0] == left.marginX && to[0] - right.cellFitInset == right.marginX, "shrinking window stays anchored at opposite edges");
         int[] sideFrom = left.cellBounds(0);
         int[] mainTo = right.mainBounds();
-        check(sideFrom[2] == 1080 - left.marginX && mainTo[2] == 1080 - right.marginX,
+        check(Math.abs(sideFrom[2] + left.cellFitInset - (1080 - left.marginX)) <= 1
+                && mainTo[2] == 1080 - right.marginX,
                 "growing window stays anchored at opposite edges");
         System.out.println("Layout orientation regression passed: " + checks + " checks");
     }

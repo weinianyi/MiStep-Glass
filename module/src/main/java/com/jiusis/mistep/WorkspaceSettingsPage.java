@@ -44,7 +44,6 @@ import java.util.concurrent.Executors;
 final class WorkspaceSettingsPage extends FrameLayout {
     private static final int HOME = 0, CONTROL = 1, HEADER = 2, SWAP = 3, LOGS = 4, GESTURE = 5,
             ABOUT = 6, DONATE = 7, DONOR_THANKS = 8, QUICK = 9, ORIGINAL = 10, MAINTAINER_DONATE = 11;
-    private static final long DONOR_REFRESH_MS = 30_000;
     private static final int BLUE = HyperOsStyle.CONTROL_ACCENT;
     // 本版维护者（大石头）主页。酷安地址留空时关于页显示「酷安（待补充）」且不跳转。
     private static final String MAINTAINER_GITHUB_URL = "https://github.com/weinianyi/MiStep-Glass";
@@ -53,21 +52,10 @@ final class WorkspaceSettingsPage extends FrameLayout {
     private final boolean dark;
     private final int primary, secondary, surface;
     private final int[] scrollPositions = new int[MAINTAINER_DONATE + 1];
-    private final SharedPreferences aboutPreferences;
-    private final DonorFeed donorFeed;
-    private final ExecutorService donorWorker = Executors.newSingleThreadExecutor();
-    private final Runnable donorRefresh = this::refreshDonorNames;
-    private LinearLayout donorRows;
-    private int donorColumns;
-    private TextView donorStatus;
-    private List<String> donorNames;
-    private boolean started, donorRefreshing, donorRefreshFailed;
-    private int donationMethod;
-    private boolean donationTemporarilyHidden;
-    private Dialog donationDialog;
+    private boolean started;
     private final RuntimeLogController runtimeLogs;
     private TextView logStatus, logPreview;
-    private View refreshLogs, exportLogs;
+    private View refreshLogs, exportLogs, copyLockLogs, shareLockLogs;
     private TextView recordLogs;
     private final RadioButton[] choices = new RadioButton[2];
     private final boolean[] nativeChoices = new boolean[2];
@@ -85,12 +73,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         super(activity);
         this.activity = activity;
         this.runtimeLogs = runtimeLogs;
-        aboutPreferences = activity.createDeviceProtectedStorageContext()
-                .getSharedPreferences("about_settings", android.content.Context.MODE_PRIVATE);
-        donorFeed = new DonorFeed(activity);
         QuickOpen.syncDesktopIcon(activity);
-        donationMethod = state == null ? 0 : state.getInt("donation_method", 0);
-        donationTemporarilyHidden = state != null && state.getBoolean("donation_temporary_hidden", false);
         dark = (getResources().getConfiguration().uiMode & 48) == 32;
         primary = activity.settingsColor("miuix_preference_primary_text_color_" + (dark ? "dark" : "light"),
                 dark ? 0xfff4f5f8 : 0xff000000);
@@ -103,15 +86,14 @@ final class WorkspaceSettingsPage extends FrameLayout {
                 System.arraycopy(saved, 0, scrollPositions, 0, Math.min(saved.length, scrollPositions.length));
         }
         int restored = state == null ? HOME : state.getInt("settings_page", HOME);
-        show(restored >= HOME && restored <= MAINTAINER_DONATE ? restored : HOME, false);
+        show(restored == DONATE || restored == DONOR_THANKS ? ABOUT
+                : restored >= HOME && restored <= MAINTAINER_DONATE ? restored : HOME, false);
     }
 
     void save(Bundle state) {
         scrollPositions[screen] = scroll.getScrollY();
         state.putInt("settings_page", screen);
         state.putIntArray("settings_scroll", scrollPositions);
-        state.putInt("donation_method", donationMethod);
-        state.putBoolean("donation_temporary_hidden", donationTemporarilyHidden);
     }
 
     void refreshLayout() {
@@ -120,19 +102,11 @@ final class WorkspaceSettingsPage extends FrameLayout {
 
     boolean goBack() {
         if (screen == HOME) return false;
-        show(screen == DONATE || screen == DONOR_THANKS ? ORIGINAL
-                : screen == ORIGINAL || screen == MAINTAINER_DONATE ? ABOUT : HOME, true);
+        show(screen == MAINTAINER_DONATE || screen == ORIGINAL ? ABOUT : HOME, true);
         return true;
     }
 
     private void show(int next, boolean animate) {
-        if (next == DONATE && donationHidden()) next = ORIGINAL;
-        boolean enteringDonorPage = next == DONOR_THANKS && screen != DONOR_THANKS;
-        if (next != DONOR_THANKS) {
-            removeCallbacks(donorRefresh);
-            donorRows = null;
-            donorStatus = null;
-        }
         if (scroll != null) scrollPositions[screen] = scroll.getScrollY();
         screen = next;
         removeAllViews();
@@ -162,14 +136,11 @@ final class WorkspaceSettingsPage extends FrameLayout {
         else if (next == GESTURE) gesture();
         else if (next == QUICK) quickOpen();
         else if (next == ABOUT) about();
-        else if (next == ORIGINAL) originalAuthor();
         else if (next == MAINTAINER_DONATE) maintainerDonate();
-        else if (next == DONATE) donate();
-        else if (next == DONOR_THANKS) donorThanks();
+        else if (next == ORIGINAL) originalAuthorSection();
         else buttons(next == CONTROL ? WorkspaceOptions.CONTROL_IDS : WorkspaceOptions.HEADER_IDS);
         int restoreY = scrollPositions[next];
         scroll.post(() -> scroll.scrollTo(0, restoreY));
-        if (enteringDonorPage) refreshDonorNames();
         if (animate && android.animation.ValueAnimator.areAnimatorsEnabled()) {
             content.setAlpha(0f);
             content.animate().alpha(1f).setDuration(160).start();
@@ -209,6 +180,20 @@ final class WorkspaceSettingsPage extends FrameLayout {
         });
         lockRow.setOnClickListener(v -> keepOnLock.toggle());
         interaction.addView(lockRow);
+        divider(interaction);
+        LinearLayout refreshRow = row();
+        TextView refreshLabel = text("工作区锁定高刷新率", 17, primary);
+        refreshLabel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        refreshRow.addView(refreshLabel, new LinearLayout.LayoutParams(0, -2, 1));
+        Switch lockRefresh = settingsSwitch("工作区锁定高刷新率", options.lockHighRefresh);
+        refreshRow.addView(lockRefresh, new LinearLayout.LayoutParams(-2, -2));
+        lockRefresh.setOnCheckedChangeListener((button, checked) -> {
+            WorkspaceOptions current = WorkspaceSettingsStore.read(activity);
+            if (current.lockHighRefresh == checked) return;
+            if (!persist(current.withLockHighRefresh(checked))) button.setChecked(!checked);
+        });
+        refreshRow.setOnClickListener(v -> lockRefresh.toggle());
+        interaction.addView(refreshRow);
         add(interaction, 0, 12);
         section("诊断");
         LinearLayout diagnostics = card();
@@ -278,17 +263,19 @@ final class WorkspaceSettingsPage extends FrameLayout {
         divider(maintainer);
         menu(maintainer, "捐赠支持", "请大石头吃根冰棍", () -> show(MAINTAINER_DONATE, true));
         add(maintainer, 0, 12);
-        // Original-author attribution lives on a secondary page behind
-        // a small footer link, per maintainer request; nothing removed.
-        TextView originalLink = text("原项目与致谢", 12, secondary);
-        originalLink.setGravity(Gravity.CENTER);
-        originalLink.setPadding(dp(16), dp(14), dp(16), dp(14));
-        originalLink.setOnClickListener(v -> show(ORIGINAL, true));
-        add(originalLink, 0, 0);
+        // v1.0.43: original-author info back in a secondary menu
+        // (bottom small entry); author donate QR and donor-thanks
+        // stay removed, attribution kept inside.
+        TextView originalEntry = text("原项目与致谢", 13, secondary);
+        originalEntry.setGravity(Gravity.CENTER);
+        originalEntry.setPadding(0, dp(10), 0, dp(10));
+        originalEntry.setClickable(true);
+        originalEntry.setOnClickListener(v -> show(ORIGINAL, true));
+        add(originalEntry, 6, 0);
     }
 
-    /** Secondary page: original author JIUSIS, repo, donate, thanks. */
-    private void originalAuthor() {
+    /** Original author JIUSIS info, secondary page from about. */
+    private void originalAuthorSection() {
         section("原作者 · 君九思 JIUSIS");
         LinearLayout originalBody = card();
         menu(originalBody, "项目仓库", "GitHub · JIUSIS / MiStep",
@@ -300,23 +287,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
         divider(originalBody);
         menu(originalBody, "抖音", "原作者动态",
                 () -> openLink("https://www.iesdouyin.com/share/user/MS4wLjABAAAAwO_VlPNVbWRMdL5IKWyZmlYsgQWp1F7242NaGaChouEgyhgSH3A1vufR90CNWshx?u_code=4af0205jm7b6&did=MS4wLjABAAAAcPUqe1yfW2XQDXt_6aKgTqt-iCG5oBjpQ1-IXRV42TiF3OQp2aRnEMkkL9D98zEJ&iid=MS4wLjABAAAABcarNUFlFQX1acVALzLVSpihiFYInZAz1hvCeN41hTtxk8oCmzazMurlvhbTkIfi&with_sec_did=1&sec_uid=MS4wLjABAAAAwO_VlPNVbWRMdL5IKWyZmlYsgQWp1F7242NaGaChouEgyhgSH3A1vufR90CNWshx&from_ssr=1&from_aid=1128&timestamp=1794330190"));
-        boolean showDonation = !donationHidden();
-        divider(originalBody);
-        if (showDonation) {
-            LinearLayout entry = menu(originalBody, "捐赠", "赛博乞讨", () -> show(DONATE, true));
-            entry.setOnLongClickListener(v -> {
-                showDonationDialog(false);
-                return true;
-            });
-            divider(originalBody);
-        }
-        menu(originalBody, "捐赠致谢", "感谢支持 MiStep 的朋友", () -> show(DONOR_THANKS, true));
         add(originalBody, 0, 12);
-        if (showDonation) {
-            TextView hint = text("纯为爱发电 · 长按捐赠入口可关闭", 12, secondary);
-            hint.setGravity(Gravity.CENTER);
-            add(hint, 0, 0);
-        }
     }
 
     /**
@@ -432,262 +403,11 @@ final class WorkspaceSettingsPage extends FrameLayout {
         }
     }
 
-    private void donorThanks() {
-        section("排名不分先后");
-        donorRows = card();
-        int width = getWidth() > 0 ? getWidth() : getResources().getDisplayMetrics().widthPixels;
-        donorColumns = donorColumnCount(Math.min(width, dp(680)), content);
-        content.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if (right - left == oldRight - oldLeft) return;
-            // Rebuild after layout so the new rows receive their own measure pass.
-            view.post(() -> {
-                if (view != content || donorRows == null) return;
-                int columns = donorColumnCount(view.getWidth(), view);
-                if (columns != donorColumns) {
-                    donorColumns = columns;
-                    renderDonorNames();
-                }
-            });
-        });
-        add(donorRows, 0, 10);
-        donorStatus = text("", 13, secondary);
-        donorStatus.setGravity(Gravity.CENTER);
-        donorStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        add(donorStatus, 0, 0);
-        renderDonorNames();
-    }
+    void setStarted(boolean started) { this.started = started; }
 
-    private int donorColumnCount(int width, View parent) {
-        int cellWidth = Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_SP, 104, getResources().getDisplayMetrics()));
-        int available = width - parent.getPaddingLeft() - parent.getPaddingRight();
-        return Math.max(1, Math.min(4, available / Math.max(1, cellWidth)));
-    }
+    void closeDialogs() {}
 
-    private void renderDonorNames() {
-        if (donorRows == null) return;
-        donorRows.removeAllViews();
-        boolean hasNames = donorNames != null && !donorNames.isEmpty();
-        donorRows.setVisibility(hasNames ? VISIBLE : GONE);
-        if (hasNames) {
-            for (int first = 0; first < donorNames.size(); first += donorColumns) {
-                if (donorRows.getChildCount() > 0) divider(donorRows);
-                LinearLayout row = new LinearLayout(activity);
-                row.setBaselineAligned(false);
-                row.setWeightSum(donorColumns);
-                int end = Math.min(first + donorColumns, donorNames.size());
-                for (int index = first; index < end; index++) {
-                    TextView label = text(donorNames.get(index), 17, primary);
-                    label.setMinHeight(dp(44));
-                    label.setGravity(Gravity.CENTER);
-                    label.setPadding(dp(8), dp(8), dp(8), dp(8));
-                    row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-                }
-                donorRows.addView(row, new LinearLayout.LayoutParams(-1, -2));
-            }
-        }
-        String status = donorRefreshFailed ? (donorNames == null ? "暂时无法加载名单" : "暂时无法更新，已显示上次名单")
-                : hasNames ? "" : donorNames == null && donorFeed.isConfigured() ? "正在加载名单…" : "暂无公开名单";
-        donorStatus.setText(status);
-        donorStatus.setVisibility(status.isEmpty() ? GONE : VISIBLE);
-    }
-
-    void setStarted(boolean started) {
-        this.started = started;
-        if (started) refreshDonorNames();
-        else removeCallbacks(donorRefresh);
-    }
-
-    private void refreshDonorNames() {
-        if (!started || screen != DONOR_THANKS || donorRefreshing || !donorFeed.isConfigured()) return;
-        removeCallbacks(donorRefresh);
-        donorRefreshing = true;
-        boolean loadCache = donorNames == null;
-        donorWorker.execute(() -> {
-            List<String> cached = loadCache ? donorFeed.cachedNames() : null;
-            if (cached != null) {
-                activity.runOnUiThread(() -> {
-                    donorNames = cached;
-                    if (started) renderDonorNames();
-                });
-            }
-            try {
-                List<String> updated = donorFeed.refreshNames();
-                activity.runOnUiThread(() -> finishDonorRefresh(updated));
-            } catch (java.io.IOException | org.json.JSONException unavailable) {
-                activity.runOnUiThread(() -> finishDonorRefresh(null));
-            }
-        });
-    }
-
-    private void finishDonorRefresh(List<String> updated) {
-        donorRefreshing = false;
-        boolean changed = donorRefreshFailed != (updated == null);
-        donorRefreshFailed = updated == null;
-        if (updated != null && !updated.equals(donorNames)) {
-            donorNames = updated;
-            changed = true;
-        }
-        if (started && screen == DONOR_THANKS) {
-            if (changed) renderDonorNames();
-            postDelayed(donorRefresh, DONOR_REFRESH_MS);
-        }
-    }
-
-    void closeDialogs() {
-        if (donationDialog != null) {
-            donationDialog.dismiss();
-            donationDialog = null;
-        }
-    }
-
-    void close() {
-        setStarted(false);
-        donorWorker.shutdownNow();
-        closeDialogs();
-    }
-
-    private void showDonationDialog(boolean permanent) {
-        closeDialogs();
-        Dialog dialog = new Dialog(activity);
-        donationDialog = dialog;
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout panel = card();
-        panel.setPadding(dp(8), dp(22), dp(8), dp(8));
-        TextView title = text(permanent ? "永久关闭捐赠入口？" : "关闭捐赠入口", 20, primary);
-        title.setTypeface(Typeface.create("sans-serif-medium", 0));
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(dp(16), 0, dp(16), dp(18));
-        title.setAccessibilityHeading(true);
-        panel.addView(title, new LinearLayout.LayoutParams(-1, -2));
-        if (permanent) {
-            TextView message = text("确认后将不再显示捐赠入口，且无法在设置中恢复。", 14, secondary);
-            message.setGravity(Gravity.CENTER);
-            message.setLineSpacing(dp(5), 1f);
-            message.setPadding(dp(18), 0, dp(18), dp(22));
-            panel.addView(message, new LinearLayout.LayoutParams(-1, -2));
-        } else {
-            menu(panel, "临时关闭", "本次隐藏，重新打开设置后恢复", () -> {
-                dialog.dismiss();
-                donationTemporarilyHidden = true;
-                show(ORIGINAL, false);
-                Toast.makeText(activity, "本次已隐藏，重新打开设置后恢复", Toast.LENGTH_SHORT).show();
-            });
-            divider(panel);
-            menu(panel, "永久关闭", "关闭后无法在设置中恢复", () -> {
-                dialog.dismiss();
-                showDonationDialog(true);
-            });
-        }
-        LinearLayout actions = new LinearLayout(activity);
-        actions.setPadding(dp(8), dp(permanent ? 0 : 12), dp(8), dp(8));
-        TextView cancel = dialogAction("取消", false, dialog::dismiss);
-        actions.addView(cancel, new LinearLayout.LayoutParams(0, -2, 1));
-        if (permanent) {
-            TextView confirm = dialogAction("永久关闭", true, () -> {
-                if (closeDonationPermanently()) {
-                    dialog.dismiss();
-                    show(ORIGINAL, false);
-                    Toast.makeText(activity, "捐赠入口已永久关闭", Toast.LENGTH_SHORT).show();
-                }
-            });
-            LinearLayout.LayoutParams confirmSize = new LinearLayout.LayoutParams(0, -2, 1);
-            confirmSize.leftMargin = dp(12);
-            actions.addView(confirm, confirmSize);
-        }
-        panel.addView(actions, new LinearLayout.LayoutParams(-1, -2));
-        dialog.setContentView(panel);
-        Window window = dialog.getWindow();
-        window.setBackgroundDrawable(new ColorDrawable(0));
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        window.setDimAmount(.32f);
-        window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        dialog.show();
-        window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(32), dp(560)), -2);
-        WindowManager.LayoutParams placement = window.getAttributes();
-        placement.y = dp(16);
-        window.setAttributes(placement);
-    }
-
-    private TextView dialogAction(String label, boolean destructive, Runnable action) {
-        TextView button = text(label, 16, destructive ? 0xffffffff : primary);
-        button.setGravity(Gravity.CENTER);
-        button.setTypeface(Typeface.create("sans-serif-medium", 0));
-        button.setMinHeight(dp(48));
-        button.setPadding(dp(12), dp(14), dp(12), dp(14));
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x20ffffff : 0x14000000),
-                shape(destructive ? 0xffd74742 : dark ? 0xff2a2d34 : 0xfff0f1f3, 12), null));
-        button.setOnClickListener(v -> action.run());
-        return button;
-    }
-
-    private void donate() {
-        TextView title = text("给 MiStep 添一点口粮", 23, primary);
-        title.setTypeface(Typeface.create("sans-serif-medium", 0));
-        title.setGravity(Gravity.CENTER);
-        title.setAccessibilityHeading(true);
-        add(title, 22, 14);
-        TextView note = text("MiStep 纯为爱发电。\n如果你觉得它做得不错，欢迎给作者添一点口粮。\n支持完全自愿，感谢每一份心意。", 14, secondary);
-        note.setGravity(Gravity.CENTER);
-        note.setLineSpacing(dp(6), 1f);
-        add(note, 0, 24);
-
-        LinearLayout methods = new LinearLayout(activity);
-        methods.setPadding(dp(4), dp(4), dp(4), dp(4));
-        methods.setBackground(shape(dark ? 0xff292c32 : 0xffe7e9ed, 8));
-        TextView[] tabs = new TextView[2];
-        FrameLayout qrFrame = new FrameLayout(activity);
-        qrFrame.setBackground(shape(0xffffffff, 8));
-        qrFrame.setPadding(dp(4), dp(4), dp(4), dp(4));
-        ImageView qr = new ImageView(activity) {
-            @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                int width = MeasureSpec.getSize(widthSpec);
-                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
-                        MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY));
-            }
-        };
-        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        qrFrame.addView(qr, new FrameLayout.LayoutParams(-1, -2));
-        Runnable select = () -> {
-            int selected = donationMethod == 1 ? 1 : 0;
-            for (int i = 0; i < tabs.length; i++) {
-                tabs[i].setSelected(i == selected);
-                tabs[i].setTextColor(i == selected ? (i == 0 ? 0xff078047 : 0xff1677ff) : secondary);
-                tabs[i].setBackground(i == selected ? shape(0xffffffff, 6) : null);
-            }
-            String resource = selected == 0 ? "donate_wechat" : "donate_alipay";
-            int id = getResources().getIdentifier(resource, "drawable", activity.getPackageName());
-            qr.setImageResource(id);
-            qr.setContentDescription(selected == 0 ? "微信收款二维码" : "支付宝收款二维码");
-        };
-        for (int i = 0; i < tabs.length; i++) {
-            final int method = i;
-            TextView tab = text(i == 0 ? "微信" : "支付宝", 16, primary);
-            tab.setGravity(Gravity.CENTER);
-            tab.setTypeface(Typeface.create("sans-serif-medium", 0));
-            tab.setMinHeight(dp(44));
-            tab.setPadding(dp(8), dp(10), dp(8), dp(10));
-            tab.setOnClickListener(v -> { donationMethod = method; select.run(); });
-            tabs[i] = tab;
-            methods.addView(tab, new LinearLayout.LayoutParams(0, -2, 1));
-        }
-        add(methods, 0, 16);
-        add(qrFrame, 0, 18);
-        TextView thanks = text("谢谢你的喜欢与支持", 13, secondary);
-        thanks.setGravity(Gravity.CENTER);
-        add(thanks, 0, 0);
-        select.run();
-    }
-
-    private boolean donationHidden() {
-        return donationTemporarilyHidden || aboutPreferences.getBoolean("donation_permanently_closed", false);
-    }
-
-    private boolean closeDonationPermanently() {
-        if (aboutPreferences.edit().putBoolean("donation_permanently_closed", true).commit()) return true;
-        Toast.makeText(activity, "未能保存，请重试", Toast.LENGTH_SHORT).show();
-        return false;
-    }
+    void close() { setStarted(false); }
 
     private void openLink(String url) {
         try { activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))
@@ -698,7 +418,7 @@ final class WorkspaceSettingsPage extends FrameLayout {
     }
 
     private void logs() {
-        TextView note = text("先开始录制，再复现问题，返回后点结束并导出；最长60秒，支持锁屏复现。需要 Root 权限：请先在 KernelSU 管理器里给 Mi Step 授权超级用户。诊断包含系统日志及窗口信息，分享前请检查。", 13, secondary);
+        TextView note = text("锁屏日志会自动保存最近约7天，卡死或重启后不用录制，直接点「复制锁屏日志」或导出诊断包就能拿到上一轮记录。其它问题先开始录制，再复现，返回后点结束并导出；最长60秒。需要 Root 权限：请先在 KernelSU 管理器里给 Mi Step 授权超级用户。诊断包含系统日志及窗口信息，分享前请检查。", 13, secondary);
         note.setPadding(dp(16), 0, dp(16), 0);
         add(note, 0, 18);
         LinearLayout description = card();
@@ -727,6 +447,14 @@ final class WorkspaceSettingsPage extends FrameLayout {
         recordLogs = action("开始录制问题（最长60秒）", false, runtimeLogs::record);
         recordLogs.setMinimumHeight(dp(50));
         add(recordLogs, 0, 14);
+        LinearLayout lockActions = new LinearLayout(activity);
+        copyLockLogs = action("复制锁屏日志", false, runtimeLogs::copyLockLog);
+        shareLockLogs = action("分享锁屏日志", false, runtimeLogs::shareLockLog);
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(0, dp(50), 1);
+        copyParams.rightMargin = dp(12);
+        lockActions.addView(copyLockLogs, copyParams);
+        lockActions.addView(shareLockLogs, new LinearLayout.LayoutParams(0, dp(50), 1));
+        add(lockActions, 0, 14);
         logStatus = text("", 13, secondary);
         logStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         logStatus.setPadding(dp(16), 0, dp(16), 0);
@@ -761,6 +489,8 @@ final class WorkspaceSettingsPage extends FrameLayout {
         exportLogs.setAlpha(runtimeLogs.canExport() ? 1f : .45f);
         recordLogs.setText(runtimeLogs.recording()?"结束录制并采集诊断":"开始录制问题（最长60秒）");
         recordLogs.setEnabled(runtimeLogs.recording()||!runtimeLogs.busy()); recordLogs.setAlpha(runtimeLogs.recording()||!runtimeLogs.busy()?1f:.45f);
+        copyLockLogs.setEnabled(!runtimeLogs.busy()); copyLockLogs.setAlpha(runtimeLogs.busy()?.45f:1f);
+        shareLockLogs.setEnabled(!runtimeLogs.busy()); shareLockLogs.setAlpha(runtimeLogs.busy()?.45f:1f);
     }
 
     private int visibleCount(WorkspaceOptions options, int[] ids, int from) {

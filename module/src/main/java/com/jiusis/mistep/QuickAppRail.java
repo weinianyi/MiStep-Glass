@@ -38,6 +38,7 @@ final class QuickAppRail extends View {
     private boolean vertical;
     private boolean editing;
     private final float tileWidth;
+    private final float density;
     private final float touchSlop;
     private int selectedIndex = -1;
     private int stackFromIndex = -1;
@@ -66,6 +67,7 @@ final class QuickAppRail extends View {
         this.apps = list == null ? Collections.emptyList() : Collections.unmodifiableList(new java.util.ArrayList<>(list));
         this.listener = listener;
         float f = context.getResources().getDisplayMetrics().density;
+        this.density = f;
         this.tileWidth = 48.0f * f;
         this.padding = 10.0f * f;
         this.iconSize = 31.0f * f;
@@ -107,10 +109,10 @@ final class QuickAppRail extends View {
         selectedIndex = target;
         activeIndex = -1;
         scroller.forceFinished(true);
-        float left = tileCenter(target) - tileWidth * .5f;
+        float left = tileCenter(target) - tile() * .5f;
         if (left < scrollOffset) setOffset(left);
-        else if (left + tileWidth > scrollOffset + getWidth())
-            setOffset(left + tileWidth - getWidth());
+        else if (left + tile() > scrollOffset + getWidth())
+            setOffset(left + tile() - getWidth());
         stackProgress = 0f;
         stackAnimator = ValueAnimator.ofFloat(0f, 1f);
         stackAnimator.setDuration(230L);
@@ -129,6 +131,12 @@ final class QuickAppRail extends View {
             }
         });
         stackAnimator.start();
+    }
+
+    /** Whole tiles fill the panel: no half-cut icon at the right edge
+     *  on foldable outer/inner widths (v1.0.44). */
+    private float tile() {
+        return FoldableGeometryPolicy.railTileWidth(getWidth(), padding, density);
     }
 
     void setApps(List<QuickApp> next) {
@@ -157,9 +165,9 @@ final class QuickAppRail extends View {
         canvas.translate(-this.scrollOffset, 0.0f);
         float iconY = getHeight() * 0.5f;
         boolean stacking = stackProgress < 1f && stackFromIndex >= 0 && stackToIndex >= 0;
-        int first = Math.max(0, (int) Math.floor((scrollOffset - padding) / tileWidth) - 1);
+        int first = Math.max(0, (int) Math.floor((scrollOffset - padding) / tile()) - 1);
         int end = Math.min(apps.size(),
-                (int) Math.ceil((scrollOffset + getWidth() - padding) / tileWidth) + 1);
+                (int) Math.ceil((scrollOffset + getWidth() - padding) / tile()) + 1);
         for (int i = first; i < end; i++) {
             if (!stacking || (i != stackFromIndex && i != stackToIndex)) {
                 float scale = i == this.activeIndex && this.down && !this.editing
@@ -169,7 +177,7 @@ final class QuickAppRail extends View {
         }
         if (stacking) {
             float progress = stackProgress;
-            float travel = tileWidth * stackDirection;
+            float travel = tile() * stackDirection;
             drawIcon(canvas, stackFromIndex,
                     tileCenter(stackFromIndex) + travel * progress,
                     iconY, 1f - 0.24f * progress,
@@ -328,7 +336,7 @@ final class QuickAppRail extends View {
         if (this.apps.isEmpty() || f < 0 || f >= getWidth()) {
             return -1;
         }
-        int index = (int) Math.floor(((f + this.scrollOffset) - this.padding) / this.tileWidth);
+        int index = (int) Math.floor(((f + this.scrollOffset) - this.padding) / tile());
         return index >= 0 && index < this.apps.size() ? index : -1;
     }
 
@@ -342,11 +350,11 @@ final class QuickAppRail extends View {
     }
 
     private float tileCenter(int i) {
-        return this.padding + (this.tileWidth * (i + 0.5f));
+        return this.padding + (tile() * (i + 0.5f));
     }
 
     private float contentWidth() {
-        return (this.padding * 2.0f) + (this.tileWidth * this.apps.size());
+        return (this.padding * 2.0f) + (tile() * this.apps.size());
     }
 
     private float maxScroll() {

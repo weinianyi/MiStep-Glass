@@ -342,14 +342,14 @@ final class MiStepDesktopLaunchBridge {
                             || !binder.equals(XposedHelpers.callMethod(token, "asBinder"))
                             || Boolean.TRUE.equals(XposedHelpers.callMethod(info, "hasParentTask"))
                             || component == null || !pkg.equals(component.getPackageName())
-                            // v1.0.61: message intents can re-root the task
-                            // (base becomes chat/trampoline), failing the
-                            // launcher-component identity check. Retained
-                            // rows are exact token/taskId/user/display/
-                            // mode6/package matches; that is sufficient.
-                            || (!state.retained && !TaskLaunchIdentity.matches(
-                                    context.getPackageManager(),
-                                    launch.getComponent(), info))) continue;
+                            // v1.0.61/v1.0.53: message intents can re-root
+                            // the task (base becomes chat/trampoline),
+                            // failing the launcher-component identity
+                            // check and making the desktop icon do
+                            // nothing. Rows are exact token/taskId/user/
+                            // display/mode6/package matches with Home
+                            // focused; that is sufficient.
+                            ) continue;
                     if (found != null) {
                         // Same package, multiple retained tasks: prefer
                         // the focused one instead of abandoning to native.

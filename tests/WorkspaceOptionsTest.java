@@ -24,11 +24,12 @@ public final class WorkspaceOptionsTest {
             check(!WorkspaceOptions.label(id).isEmpty(), "setting has no label");
         }
         check(new WorkspaceOptions(1 << 28, 99).hiddenButtons == 0, "unknown bit leaked into options");
-        // v1.0.38: infinite side windows removed; stored true must not re-enable.
-        check(!new WorkspaceOptions(0, 0, 0, false, true).scrollSideTasks,
-                "infinite side windows must stay removed");
-        check(!defaults.withScrollSideTasks(true).scrollSideTasks,
-                "withScrollSideTasks must not re-enable infinite side windows");
+        // v1.0.40: side paging prototype always on (max 3 pages, capped
+        // in SidePagePolicy); stored value does not change it.
+        check(new WorkspaceOptions(0, 0, 0, false, false).scrollSideTasks,
+                "side paging must stay enabled");
+        check(defaults.withScrollSideTasks(false).scrollSideTasks,
+                "side paging must stay enabled");
         check(new WorkspaceOptions(0, -1).swapMode == WorkspaceOptions.GROW_IN_PLACE, "invalid mode changed existing behavior");
         for (boolean right : new boolean[]{false, true}) for (int mode : new int[]{0, 1}) {
             WorkspaceOptions options = defaults.withVisible(WorkspaceOptions.WIFI, false).withSwapMode(mode);
@@ -58,6 +59,10 @@ public final class WorkspaceOptionsTest {
                 }
             }
         }
+        check(defaults.lockHighRefresh, "high refresh lock defaults on");
+        check(!defaults.withLockHighRefresh(false).lockHighRefresh, "refresh switch off");
+        check(defaults.withLockHighRefresh(false).withVisible(WorkspaceOptions.WIFI, false)
+                .lockHighRefresh == false, "other switches keep refresh choice");
         System.out.println("WorkspaceOptions checks=" + checks + " passed (both modes, both sides, real task geometry)");
     }
 }

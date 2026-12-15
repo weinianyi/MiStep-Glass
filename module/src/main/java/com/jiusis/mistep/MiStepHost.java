@@ -87,10 +87,26 @@ public final class MiStepHost {
     private float sideDownX, sideDownY, sideLastPosition, sideOffset, savedSideOffset;
     private final java.util.ArrayList<Slot> sideAttached = new java.util.ArrayList<>();
     private android.animation.ValueAnimator sideScrollAnimator;
+    private VsyncAnim.Handle sidePageAnim;
     private android.view.VelocityTracker sideVelocity;
     private android.widget.OverScroller sideFling;
     private Runnable sideFlingFrame;
     private boolean sideCompacting, sideDesktopRevealing;
+    // v1.0.42 side paging: max 6 pages, added only via dots popup (+).
+    private int sidePageCount = 1, desiredSideRows, pendingSidePage = -1;
+    private int pendingSideDirection;
+    private boolean pageGestureArmed, pageGestureFired;
+    private View pageDots;
+    private FrameLayout pageClosePopup;
+    private boolean closingSidePage, pagePopupOpen, reopenPagePopup;
+    private float pageGestureStartX, pageGestureStartY;
+    // v1.0.46 finger-follow page drag (two-finger side swipe + dots).
+    private boolean pageDragActive;
+    private int pageDragStartPage;
+    private float pageDragStartOffset, pageDragStartX, pageDragLastX;
+    private float pageDragVelocity;
+    private long pageDragLastTime;
+    private float pageDragDiagOffset = Float.NaN;
     private long sideRevealGeneration;
     private final java.util.IdentityHashMap<Slot, Float> sideCompactionShift = new java.util.IdentityHashMap<>();
     private float sideCompactionProgress;
@@ -134,6 +150,7 @@ public final class MiStepHost {
     private String lastBroadcastZoom;
     private volatile int screenW = 1080;
     private volatile int screenH = 2460;
+    private volatile int screenDensityDpi = 420;
     private final Object taskUsersLock = new Object();
     private final Object taskWindowStatesLock = new Object();
     private final java.util.Map<Integer, TaskWindowState> taskWindowStates =
@@ -195,6 +212,7 @@ public final class MiStepHost {
     private int carrierSlotIndex = -1;
     private MiStepTopBar topBar;
     private volatile WorkspaceOptions workspaceOptions = WorkspaceOptions.DEFAULT;
+    private float appliedRefreshRate, attemptedRefreshRate = -1f;
     private WorkspaceSettingsClient workspaceSettings;
     private FrameLayout topLiveClip;
     private MiStepTopTaskPane topTaskPane;
@@ -235,6 +253,12 @@ public final class MiStepHost {
     private boolean keyguardWindowNotTouchable;
     private float keyguardWindowAlpha;
     private int keyguardResumeIndex = -1;
+    // v1.0.51: unlock reconcile watchdog. Whichever unlock path arrives
+    // first (handoff / USER_PRESENT / SCREEN_ON / native wake) used to
+    // swallow the others, leaving retained/locked/NOT_TOUCHABLE/pill
+    // residue: visible workspace, dead touches, missing bottom bar.
+    private long unlockReconcileGeneration;
+    private int unlockReconcileAttempts;
     private volatile boolean retainedOnExit;
     private long retainedExitSourceEpoch = -1;
     private String pendingSuspendReason;
@@ -703,6 +727,8 @@ public final class MiStepHost {
                 retainedForLock = false;
                 suspendSession("lock-retention-disabled");
             }
+            attemptedRefreshRate = -1f;
+            updateRefreshRateLock();
             log("workspace settings applied hidden=" + options.hiddenButtons + " swap=" + options.swapMode
                     + " keepOnLock=" + options.keepOnLock + " scrollSideTasks=" + options.scrollSideTasks);
         });
@@ -745,8 +771,13 @@ public final class MiStepHost {
         }
         h.main.post(() -> {
             h.screenOn = on;
+            h.attemptedRefreshRate = -1f;
+            h.updateRefreshRateLock();
             h.publishDesktopSideTasks();
             if (!on) {
+                h.unlockReconcileGeneration++;
+                h.unlockReconcileAttempts = 0;
+                h.logLockDiag("screen-off");
                 MiStepUnlockHandoff pending = h.unlockHandoff;
                 h.unlockHandoff = null;
                 if (pending != null) pending.cancel();
@@ -759,15 +790,21 @@ public final class MiStepHost {
                 if (!h.workspaceOptions.keepOnLock || !h.retainWorkspaceForLock())
                     h.suspendSession("screen-lock");
             } else {
+                h.logLockDiag("screen-on");
                 if (h.retainedForLock) h.leaveKeyguardPrivacy();
                 h.updateTopBarState();
+                h.scheduleUnlockReconcile("screen-on");
             }
         });
     }
 
     public static void onUserPresent() {
         MiStepHost h = sInstance;
-        if (h != null) h.main.post(h::leaveKeyguardPrivacy);
+        if (h != null) h.main.post(() -> {
+            h.logLockDiag("user-present");
+            h.leaveKeyguardPrivacy();
+            h.scheduleUnlockReconcile("user-present");
+        });
     }
 
     public static void onNativeWake() {
@@ -775,8 +812,10 @@ public final class MiStepHost {
         if (h == null) return;
         Runnable restore = () -> {
             if (!h.retainedForLock) return;
+            h.logLockDiag("native-wake");
             h.leaveKeyguardPrivacy();
             if (!h.retainedForLock) log("retained workspace restored from native wake");
+            h.scheduleUnlockReconcile("native-wake");
         };
         if (Looper.myLooper() == h.main.getLooper()) restore.run();
         else h.main.post(restore);
@@ -825,6 +864,13 @@ public final class MiStepHost {
         }, () -> {
             h.unlockHandoff = null;
             if (MiStepEntryGuard.canOpen(h.ctx)) nativeHide.run();
+            // v1.0.51: handoff success/failure/timeout all end here.
+            // Previously retainedForLock stayed true forever (the
+            // USER_PRESENT/SCREEN_ON leaves were swallowed while the
+            // handoff was active), leaving a dead workspace.
+            h.logLockDiag("handoff-complete");
+            if (h.retainedForLock) h.leaveKeyguardPrivacy();
+            h.scheduleUnlockReconcile("handoff-complete");
         });
         h.unlockHandoff = handoff;
         log("authenticated retained unlock waiting for WMS commit and Host frame");
@@ -1358,53 +1404,85 @@ public final class MiStepHost {
         h.main.post(() -> h.swapWithMain(slot));
     }
 
-    /** Keep the original notification dispatch until this exact side owner is released. */
+    /**
+     * Notification click (v1.0.50): if the target task lives in a side
+     * cell on any page, the top window, or a still cell, promote that
+     * exact task to main (original main swaps into its cell) and only
+     * then deliver the original PendingIntent dispatch, so the deep
+     * link page opens instead of the app home. Exited workspace and
+     * non-cell apps keep the native dispatch untouched.
+     */
     static boolean promoteForNotification(String pkg, int userId, Runnable dispatch) {
         MiStepHost h = sInstance;
         if (h == null || dispatch == null || pkg == null || Looper.myLooper() != h.main.getLooper()
                 || !h.screenOn || h.keyguardLocked
                 || !h.supportsTaskUser(userId) || h.promotion != null || h.transferBusy) return false;
-        if (h.scene == SUSPENDED && h.retainedOnExit) {
-            // Notification into a retained (hidden) task: release it to
-            // fullscreen first, then let the original dispatch land.
-            for (Slot slot : h.slots) {
-                if (slot.index > SLOT_MAIN && slot.occupied && !slot.parked
-                        && pkg.equals(slot.pkg)) {
-                    log("notification releases retained task=" + slot.taskId + " package=" + pkg);
-                    h.releaseRetainedTaskToMain(slot, true);
-                    h.main.postDelayed(dispatch, 400L);
-                    return true;
-                }
-            }
-            return false;
-        }
         if (h.scene != ACTIVE) return false;
-        Slot match = null;
+        if (h.isSideMotionRunning() || h.sideCaptured) h.finishSideScroll();
+        if (h.promotion != null || h.transferBusy) return false;
+        int currentPage = h.layout == null ? -1 : h.currentSidePage();
+        java.util.ArrayList<NotificationPromotionPolicy.Candidate> candidates =
+                new java.util.ArrayList<>();
+        java.util.IdentityHashMap<NotificationPromotionPolicy.Candidate, Slot> owners =
+                new java.util.IdentityHashMap<>();
         for (Slot slot : h.slots) {
-            if (slot.index <= SLOT_MAIN || (slot.index >= h.CELL_SLOT_COUNT && slot.index != SLOT_TOP) || !slot.occupied || slot.parked || slot.frozen
-                    || slot.carrier || slot.windowMode != 6 || !pkg.equals(slot.pkg)
-                    || !h.mayWriteSideSurface(slot)
-                    || !h.controllerOwns(slot, slot.taskId, slot.taskToken)) continue;
+            if (slot == null || slot.index <= SLOT_MAIN) continue;
+            boolean userMatch = false;
             try {
                 Object info = XposedHelpers.getObjectField(slot.controller, "mTaskInfo");
-                if (XposedHelpers.getIntField(info, "taskId") != slot.taskId
-                        || XposedHelpers.getIntField(info, "userId") != userId) continue;
-            } catch (Throwable stale) { continue; }
-            if (match != null) return false;
-            match = slot;
+                userMatch = XposedHelpers.getIntField(info, "taskId") == slot.taskId
+                        && XposedHelpers.getIntField(info, "userId") == userId;
+            } catch (Throwable stale) { userMatch = false; }
+            int page = slot.sideRow >= 0 && h.layout != null
+                    ? SidePagePolicy.pageOfRow(slot.sideRow, h.layout.cellCount) : -1;
+            NotificationPromotionPolicy.Candidate candidate =
+                    new NotificationPromotionPolicy.Candidate(
+                            slot.index, slot.index == SLOT_TOP, slot.occupied, slot.parked,
+                            slot.frozen, slot.carrier, slot.still, slot.windowMode,
+                            pkg.equals(slot.pkg), userMatch,
+                            h.controllerOwns(slot, slot.taskId, slot.taskToken),
+                            h.mayWriteSideSurface(slot), page, currentPage);
+            candidates.add(candidate);
+            owners.put(candidate, slot);
         }
+        NotificationPromotionPolicy.Decision decision = NotificationPromotionPolicy.decide(
+                true, h.promotion != null || h.transferBusy, candidates);
+        if (decision.action == NotificationPromotionPolicy.NONE) return false;
+        Slot match = owners.get(decision.candidate);
         if (match == null) return false;
-        if (match.index == SLOT_TOP) {
-            log("notification releases top task=" + match.taskId + " package=" + pkg);
-            h.swapWithMain(match.index);
-            h.main.postDelayed(dispatch, 400L);
+        if (decision.action == NotificationPromotionPolicy.TOP) {
+            if (h.topTransition != null) return false;
+            log("notification promotes top task=" + match.taskId + " package=" + pkg
+                    + " still=" + match.still);
+            // Deliver on the release completion callback, not a fixed
+            // delay; a watchdog still delivers exactly once if the
+            // release path stalls or fails, so the intent is never lost.
+            java.util.concurrent.atomic.AtomicBoolean sent =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            Runnable deliver = () -> {
+                if (sent.compareAndSet(false, true)) {
+                    log("notification resumes original dispatch task=" + match.taskId);
+                    dispatch.run();
+                }
+            };
+            h.releaseTopTask(true, true, deliver);
+            h.main.postDelayed(deliver, 2500L);
             return true;
         }
+        if (decision.candidate.needsPageSwitch()) {
+            // Non-current page: bring its page into the viewport first
+            // (same mapping as a tap), then swap from the physical cell.
+            if (!h.prepareSideRowTap(match)) return false;
+            log("notification switches to page " + (decision.candidate.page + 1)
+                    + " for task=" + match.taskId + " package=" + pkg);
+        }
+        if (match.still) h.resumeStill(match, true);
         h.swapWithMain(match.index);
         Promotion ticket = h.promotion;
         if (ticket == null || ticket.cancelled || ticket.slot != match) return false;
         ticket.notificationLaunch = dispatch;
-        log("notification waits for same-task promotion task=" + ticket.taskId + " package=" + pkg);
+        log("notification waits for same-task promotion task=" + ticket.taskId
+                + " package=" + pkg + " slot=" + match.index + " row=" + match.sideRow);
         return true;
     }
 
@@ -1796,7 +1874,7 @@ public final class MiStepHost {
             slot.taskVisible = true;
             slot.launching = false;
             // 底板/hint 是不透明的宿主 View，会盖住下面的真实任务画面：承载格必须让位。
-            View backing = sideBackingViews[slot.index];
+            View backing = slot.index < sideBackingViews.length ? sideBackingViews[slot.index] : null;
             if (backing != null) backing.setVisibility(View.GONE);
             if (slot.hint != null) slot.hint.setVisibility(View.GONE);
             // 格子的 SF 纯色底也是宿主层的子 surface，同样会挡住真实任务画面。
@@ -1943,7 +2021,7 @@ public final class MiStepHost {
             slot.taskToken = null;
             slot.pkg = null;
             slot.taskVisible = false;
-            View backing = sideBackingViews[slot.index];
+            View backing = slot.index < sideBackingViews.length ? sideBackingViews[slot.index] : null;
             if (backing != null) backing.setVisibility(View.VISIBLE);
             if (slot.hint != null) slot.hint.setVisibility(View.VISIBLE);
             log("carrier restored slot=" + slot.index + " task to main");
@@ -2128,7 +2206,7 @@ public final class MiStepHost {
     private void hideSlotChromeForPoc(int slotIndex, boolean hide) {
         try {
             leashPocSlot = hide ? slotIndex : -1;
-            View backing = sideBackingViews[slotIndex];
+            View backing = slotIndex < sideBackingViews.length ? sideBackingViews[slotIndex] : null;
             if (backing != null) {
                 backing.setVisibility(hide ? View.GONE : View.VISIBLE);
             }
@@ -2651,7 +2729,7 @@ public final class MiStepHost {
             log("host hidden; live TaskView bindings retained: " + describeTasks());
             scheduleExitLayerSweep();
         releaseVisibleNativeRetainedTask();
-        if (DeviceProfile.isTablet(ctx)) scheduleDisplayGeometryRefresh();
+        scheduleDisplayGeometryRefresh();
     }
 
     /** A native launch may change the task before the exit fade completes. */
@@ -2763,7 +2841,7 @@ public final class MiStepHost {
             publishDesktopSideTasks();
             log("host suspended; all side tasks returned alive: " + describeTasks());
             scheduleExitLayerSweep();
-            if(DeviceProfile.isTablet(ctx))scheduleDisplayGeometryRefresh();
+            scheduleDisplayGeometryRefresh();
             return;
         }
         Slot slot = slots[index];
@@ -2896,7 +2974,7 @@ public final class MiStepHost {
         if (scene != RESUMING || sceneEpoch != epoch) return;
         if (retainedForLock) { keyguardResumeIndex = 1; return; }
         if (!MiStepEntryGuard.canOpen(ctx)) { scene = SUSPENDED; return; }
-        if (DeviceProfile.isTablet(ctx)) refreshDisplayGeometry();
+        refreshDisplayGeometry();
         consumePendingMainSide();
         suppressAllStill("workspace-reentry-show");
         setWorkspaceAlpha(0f);
@@ -3320,17 +3398,24 @@ public final class MiStepHost {
         return new TopTaskGeometry(screenW,screenH,layout.topStrip,DeviceProfile.statusBarHeightPx(ctx),
                 ctx.getResources().getDisplayMetrics().density);
     }
-    /** Keep app metrics in the same logical viewport as the hosted surface and input. */
+    /**
+     * Keep app metrics in the same logical viewport as the hosted
+     * surface and input. v1.0.44 foldable: re-assert for every slot,
+     * not only the top task. After folding, a retained main task
+     * (launcher) otherwise keeps the inner display's
+     * screenSizeDp/smallestScreenWidthDp, lays out for the wide
+     * inner screen and is cut by the side column on the outer one.
+     */
     private void applyTopConfiguration(Object wct, Object token, Slot slot) {
-        if (slot == null || slot.index != SLOT_TOP) return;
-        TopTaskGeometry geometry = topGeometry();
-        XposedHelpers.callMethod(wct, "setAppBounds", token, logicalBounds(slot));
+        if (slot == null) return;
+        Rect bounds = logicalBounds(slot);
+        int dpi = slot.index == SLOT_TOP ? topGeometry().densityDpi : screenDensityDpi;
+        XposedHelpers.callMethod(wct, "setAppBounds", token, bounds);
         // Inherit native density so retained app Views never mix cached px at two DPIs.
         XposedHelpers.callMethod(wct, "setDensityDpi", token, 0);
-        int widthDp = Math.max(1, Math.round(geometry.logicalWidth * 160f / geometry.densityDpi));
-        int heightDp = Math.max(1, Math.round(geometry.logicalHeight * 160f / geometry.densityDpi));
-        XposedHelpers.callMethod(wct, "setScreenSizeDp", token, widthDp, heightDp);
-        XposedHelpers.callMethod(wct, "setSmallestScreenWidthDp", token, Math.min(widthDp, heightDp));
+        int[] dp = FoldableGeometryPolicy.configDp(bounds.width(), bounds.height(), dpi);
+        XposedHelpers.callMethod(wct, "setScreenSizeDp", token, dp[0], dp[1]);
+        XposedHelpers.callMethod(wct, "setSmallestScreenWidthDp", token, dp[2]);
     }
     private int[] slotBounds(Slot slot) {
         return slot.index==SLOT_TOP ? topGeometry().bounds() : slot.index>=CELL_SLOT_COUNT
@@ -4518,6 +4603,7 @@ public final class MiStepHost {
             } catch (Throwable error) { log("workspace surface fade: " + error); }
             finally { closeSurfaceObject(tx, "close"); }
             fadeFirstFrame = false;
+            updateRefreshRateLock();
             return;
         }
         if (globalBacking != null && layout != null && !layout.tabletLandscape) {
@@ -4597,6 +4683,60 @@ public final class MiStepHost {
             if (tx != null) XposedHelpers.callMethod(tx, "apply");
         } catch (Throwable error) { log("workspace surface fade: " + error); }
         finally { closeSurfaceObject(tx, "close"); }
+        updateRefreshRateLock();
+    }
+
+    /** v1.0.46 borrow-7: host window requests the display's highest
+     *  refresh rate while the workspace is visible; exit/background/
+     *  screen-off/battery-saver restore the system default (0).
+     *  Applied only on change; a failed update is logged and retried
+     *  on the next state change, never reported as locked. */
+    private void updateRefreshRateLock() {
+        if (root == null || lp == null || wm == null) return;
+        boolean powerSave = false;
+        float maxRate = 0f;
+        try {
+            android.os.PowerManager power = (android.os.PowerManager)
+                    ctx.getSystemService(Context.POWER_SERVICE);
+            powerSave = power != null && power.isPowerSaveMode();
+            Display display = ((DisplayManager) ctx.getSystemService(
+                    Context.DISPLAY_SERVICE)).getDisplay(Display.DEFAULT_DISPLAY);
+            if (display != null) {
+                Display.Mode[] modes = display.getSupportedModes();
+                float[] rates = new float[modes.length];
+                int[] widths = new int[modes.length];
+                int[] heights = new int[modes.length];
+                for (int i = 0; i < modes.length; i++) {
+                    rates[i] = modes[i].getRefreshRate();
+                    widths[i] = modes[i].getPhysicalWidth();
+                    heights[i] = modes[i].getPhysicalHeight();
+                }
+                Display.Mode current = display.getMode();
+                maxRate = RefreshRatePolicy.maxRate(rates, widths, heights,
+                        current.getPhysicalWidth(), current.getPhysicalHeight());
+            }
+        } catch (Throwable error) {
+            log("refresh rate probe failed: " + error);
+        }
+        float desired = RefreshRatePolicy.desiredRate(
+                workspaceOptions.lockHighRefresh,
+                (scene == ACTIVE || scene == RESUMING) && workspaceAlpha > 0f
+                        && root.getVisibility() == View.VISIBLE,
+                screenOn, keyguardLocked, powerSave, maxRate);
+        if (desired == appliedRefreshRate || desired == attemptedRefreshRate) return;
+        attemptedRefreshRate = desired;
+        float previous = lp.preferredRefreshRate;
+        lp.preferredRefreshRate = desired;
+        try {
+            wm.updateViewLayout(root, lp);
+            appliedRefreshRate = desired;
+            log("refresh rate lock " + (desired > 0f
+                    ? "on rate=" + desired : "off (system default)"));
+        } catch (Throwable error) {
+            lp.preferredRefreshRate = previous;
+            log("refresh rate lock update FAILED desired=" + desired
+                    + " applied=" + appliedRefreshRate + ": " + error);
+        }
     }
 
     private void writeFadeLayer(Object tx, Object surface, float alpha,
@@ -4860,7 +5000,7 @@ public final class MiStepHost {
             log("layout mainOnRight from gesture edge=" + mainOnRight);
         }
         log("device: " + DeviceProfile.describe(ctx));
-        float layoutDensity = ctx.getResources().getDisplayMetrics().density;
+        float layoutDensity = screenDensityDpi / 160f;
         layout = MiStepLayout.of(w, h, mainOnRight, layoutDensity, DeviceProfile.isTablet(ctx));
         CELL_SLOT_COUNT = 1 + layout.cellCount;
         mainOnRight = layout.mainOnRight;
@@ -4869,9 +5009,13 @@ public final class MiStepHost {
 
         root = new FrameLayout(ctx) {
             @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                // v1.0.43: page popup is modal; no gesture tracker may
+                // steal its taps (they fell through to the main task).
+                if (pagePopupOpen) return super.dispatchTouchEvent(event);
                 if (transitionInput != null && transitionInput.consume(event.getActionMasked())) return true;
                 if (handleClipboardOutsideTap(event)) return true;
                 if (handlePillExtensionTap(event)) return true;
+                if (trackSidePageGesture(event)) return true;
                 boolean wasCaptured = sideCaptured;
                 if (trackSideScroll(event)) {
                     if (!wasCaptured && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
@@ -4899,14 +5043,20 @@ public final class MiStepHost {
         MiStepClipboard.setStateListener(() -> refreshHostTouchRegion(true));
 
         wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+        // Explicit physical size: MATCH_PARENT can be inset by system
+        // bars/cutout on some ROMs/foldables, leaving black side bars
+        // outside the host. Runtime display bounds, any aspect/density.
+        int[] hostSize = WorkspaceBackdropPolicy.hostWindowSize(screenW, screenH);
         lp = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                hostSize[0],
+                hostSize[1],
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                         | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
                 PixelFormat.TRANSLUCENT);
         lp.gravity = Gravity.TOP | Gravity.START;
+        lp.x = 0;
+        lp.y = 0;
         lp.setTitle("MiStepHost");
         HostWindowPolicy.configure(lp);
         // APPLICATION_OVERLAY 默认被状态栏/cutout 顶下去（真机 122px）。两者都关掉后
@@ -5083,6 +5233,7 @@ public final class MiStepHost {
             }
             if (!layout.tabletLandscape) createFrameViews();
             log("Mi Step top bar ready shortcuts=" + quickApps.size());
+            updateSidePageIndicator();
         } catch (Throwable t) {
             log("top bar add failed: " + t);
         }
@@ -5119,6 +5270,8 @@ public final class MiStepHost {
                     reassertCarrier();
                 }
                 refreshHostTouchRegion();
+                attemptedRefreshRate = -1f;
+                updateRefreshRateLock();
                 if (!zoomed && !HotZoneGesture.isAttached()) {
                     log("hotzone heartbeat: re-raise");
                     HotZoneGesture.raiseAll(ctx);
@@ -6366,8 +6519,21 @@ public final class MiStepHost {
             removeCellBackground(slot);
             return;
         }
+        if (slot.sideRow >= 0 && slot.occupied && !slot.parked
+                && slot.sidePrepared && !sideRowSettledInViewport(slot)
+                && slot.cellBackground != null) {
+            // v1.0.46: keep the existing backing through a page slide.
+            // Removing it mid-slide and recreating it at settle popped
+            // the wedges for one frame (the settle flash).
+            return;
+        }
         if ((!slot.occupied && !slot.launching && !slot.promoting) || slot.parked
-                || (sideScrolling && slot.sideRow >= 0)) {
+                || (slot.sideRow >= 0 && !sideRowSettledInViewport(slot))) {
+            // v1.0.43 wedge: paging mode used to skip the exact-backdrop
+            // backing for every side row, so rounded corners exposed the
+            // mismatched layer behind. Only skip while sliding/off-page;
+            // settled in-viewport rows get the backing again (heartbeat
+            // and page-settle both call here, key covers rect origin).
             removeCellBackground(slot);
             return;
         }
@@ -6693,6 +6859,9 @@ public final class MiStepHost {
             if (display != null) {
                 Point realSize = new Point();
                 display.getRealSize(realSize);
+                android.util.DisplayMetrics real = new android.util.DisplayMetrics();
+                display.getRealMetrics(real);
+                if (real.densityDpi > 0) screenDensityDpi = real.densityDpi;
                 if (realSize.x > 0 && realSize.y > 0) {
                     width = realSize.x;
                     height = realSize.y;
@@ -6826,7 +6995,8 @@ public final class MiStepHost {
         if (!sideOrder.isEmpty()) {
             if (layout.tabletLandscape && sideOrder.size() == slots.length - 3)
                 sideOrder.add(slots[MiStepLayout.MAX_CELL_COUNT]);
-            sideOffset = sideScrolling ? Math.min(maxSideOffset(), Math.round(sideOffset)) : 0f;
+            sideOffset = sideScrolling
+                    ? SidePagePolicy.pageOffsetRows(currentSidePage(), layout.cellCount) : 0f;
             mapSideSlots((int) sideOffset);
             ensureSideViewport();
         }
@@ -6971,6 +7141,15 @@ public final class MiStepHost {
         keyguardResumeIndex = scene == RESUMING && workspaceEntering ? 1 : -1;
         workspaceEntering = false;
         workspaceGeneration++;
+        unlockReconcileAttempts = 0;
+        // v1.0.51: a pill fade-out interrupted by lock must not leave
+        // the bottom bar invisible after unlock.
+        if (toolbarPillAnimator != null) {
+            toolbarPillAnimator.cancel();
+            toolbarPillAnimator = null;
+        }
+        toolbarPillFade = 1f;
+        if (toolbarPill != null) toolbarPill.setAlpha(workspaceAlpha);
         VsyncAnim.Handle previous = workspaceAnimator;
         workspaceAnimator = null;
         if (previous != null) previous.cancel();
@@ -7006,7 +7185,8 @@ public final class MiStepHost {
                 log("native-hidden retained Host buffer warmed without showing window");
             } catch (Throwable error) { lp.alpha = oldAlpha; log("retained buffer warm stopped: " + error); }
         });
-        log("workspace retained for lock; native lockscreen zoom restored");
+        log("lock segment BEGIN retained workspace; native lockscreen zoom restored");
+        logLockDiag("segment-begin");
         return true;
     }
 
@@ -7038,6 +7218,11 @@ public final class MiStepHost {
                 writeZoom(false);
                 setZoomState(false);
             }
+            // v1.0.51: a transient reveal failure used to strand the
+            // workspace visible-but-untouchable (warm buffer alpha +
+            // NOT_TOUCHABLE + locked flag blocking heartbeat/touch).
+            logLockDiag("reveal-failed");
+            scheduleUnlockReconcile("reveal-failed");
             return;
         }
         retainedForLock = false;
@@ -7059,7 +7244,183 @@ public final class MiStepHost {
                 }
             }
         }
+        if (restore) restoreUnlockChrome("leave");
         log("keyguard privacy cleared");
+        logLockDiag("leave-done");
+        if (restore) log("lock segment END unlock restored");
+    }
+
+    /** v1.0.51: bottom pill, touch region, zoom and refresh rate are
+     * reasserted after every retained unlock, whichever path ran. */
+    private void restoreUnlockChrome(String reason) {
+        if (scene != ACTIVE || !screenOn || keyguardLocked) return;
+        setWorkspaceAlpha(1f);
+        if (root != null) {
+            root.setAlpha(1f);
+            if (root.getVisibility() != View.VISIBLE)
+                root.setVisibility(View.VISIBLE);
+        }
+        if (LockRestorePolicy.shouldRestorePill(toolbarPillFade,
+                promotion != null || liveSwapInputBlocked)) {
+            if (toolbarPillAnimator != null) {
+                toolbarPillAnimator.cancel();
+                toolbarPillAnimator = null;
+            }
+            toolbarPillFade = 1f;
+        }
+        if (toolbarPill != null) {
+            if (toolbarPill.getVisibility() != View.VISIBLE)
+                toolbarPill.setVisibility(View.VISIBLE);
+            toolbarPill.setAlpha(workspaceAlpha * toolbarPillFade);
+            toolbarPill.bringToFront();
+        }
+        // v1.0.52: a stranded NOT_TOUCHABLE / faded window alpha is
+        // cleared outright; the warm-buffer path could leave both
+        // behind with every lock flag already reading clean.
+        if (lp != null && root != null && wm != null
+                && (lp.alpha < 0.99f || (lp.flags
+                        & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)) {
+            lp.alpha = 1f;
+            lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            try { wm.updateViewLayout(root, lp); }
+            catch (Throwable error) { log("unlock window force failed: " + error); }
+        }
+        // Main window must not stay fullscreen-cut under the top panel
+        // when the warm-buffer WMS transaction did not restore zoom.
+        writeZoom(true);
+        setZoomState(true);
+        refreshHostTouchRegion(true);
+        attemptedRefreshRate = -1f;
+        updateRefreshRateLock();
+        updateTopBarState();
+        log("unlock chrome restored reason=" + reason);
+    }
+
+    private int occupiedSlotCount() {
+        int count = 0;
+        for (Slot slot : slots) if (slot.occupied) count++;
+        return count;
+    }
+
+    private int stillSlotCount() {
+        int count = 0;
+        for (Slot slot : slots) if (slot.occupied && slot.still) count++;
+        return count;
+    }
+
+    /** Package names + task state per slot at lock/unlock, so a
+     * freeze can be correlated with whichever app sat in main/side/
+     * top (user suspects WeChat). Package only, never content; the
+     * heal itself stays generic, nothing keyed to a package. */
+    private String lockSlotSnapshot() {
+        StringBuilder out = new StringBuilder("[");
+        for (Slot slot : slots) {
+            if (!slot.occupied) continue;
+            if (out.length() > 1) out.append(',');
+            out.append(slot.index == SLOT_MAIN ? "main"
+                    : slot.index == SLOT_TOP ? "top" : "side" + slot.index)
+                .append(':').append(slot.pkg == null ? "?" : slot.pkg)
+                .append('#').append(slot.taskId)
+                .append(slot.taskVisible ? ":vis" : ":hid")
+                .append(slot.still ? ":still" : "")
+                .append(slot.parked ? ":parked" : "")
+                .append(slot.frozen ? ":frozen" : "")
+                .append(slot.carrier ? ":carrier" : "")
+                .append(":mode").append(slot.windowMode);
+        }
+        return out.append(']').toString();
+    }
+
+    private void logLockDiag(String stage) {
+        log("lock diag stage=" + stage
+                + " scene=" + scene + " screenOn=" + screenOn
+                + " retained=" + retainedForLock
+                + " locked=" + keyguardLocked
+                + " hidden=" + keyguardWindowHidden
+                + " prepared=" + retainedWindowPrepared
+                + " lpAlpha=" + (lp == null ? -1f : lp.alpha)
+                + " notTouchable=" + (lp != null && (lp.flags
+                        & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+                + " workspaceAlpha=" + workspaceAlpha
+                + " pillFade=" + toolbarPillFade
+                + " pillAlpha=" + (toolbarPill == null ? -1f
+                        : toolbarPill.getAlpha())
+                + " rootVis=" + (root == null ? -1 : root.getVisibility())
+                + " canOpen=" + MiStepEntryGuard.canOpen(ctx)
+                + " attempts=" + unlockReconcileAttempts
+                + " occupied=" + occupiedSlotCount()
+                + " still=" + stillSlotCount()
+                + " slots=" + lockSlotSnapshot());
+    }
+
+    /** Watchdog: re-check lock residue shortly after unlock and heal
+     * it, bounded so a genuinely locked device is never fought. */
+    private void scheduleUnlockReconcile(String reason) {
+        if (!LockRestorePolicy.retryAllowed(unlockReconcileAttempts)) return;
+        final long generation = ++unlockReconcileGeneration;
+        for (long delay : new long[]{350L, 1200L, 3000L, 6000L}) {
+            main.postDelayed(() -> {
+                if (generation != unlockReconcileGeneration) return;
+                reconcileUnlock(reason + "+" + delay);
+            }, delay);
+        }
+    }
+
+    private void reconcileUnlock(String reason) {
+        if (unlockHandoff != null && unlockHandoff.active()) return;
+        boolean canOpen = MiStepEntryGuard.canOpen(ctx);
+        boolean notTouchable = lp != null && (lp.flags
+                & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0;
+        if (!LockRestorePolicy.shouldReconcile(canOpen, screenOn,
+                scene == ACTIVE || scene == RESUMING, retainedForLock,
+                keyguardLocked, keyguardWindowHidden, notTouchable,
+                toolbarPillFade, workspaceAlpha)) {
+            // v1.0.52: no known residue -- still force-reassert the
+            // chrome (pill/touch/zoom/alpha) and check the stuck
+            // signature, because the occasional freeze left no flag
+            // this gate knew to look at.
+            boolean chromeBusy = promotion != null || transferBusy
+                    || dragSlot != null || liveSwapInputBlocked
+                    || workspaceEntering || workspaceAnimator != null;
+            if (LockRestorePolicy.shouldForceChrome(canOpen, screenOn,
+                    scene == ACTIVE, retainedForLock, keyguardLocked,
+                    keyguardWindowHidden, chromeBusy)) {
+                boolean stuck = LockRestorePolicy.stuckDetected(notTouchable,
+                        lp == null ? 1f : lp.alpha, workspaceAlpha,
+                        toolbarPill == null ? 1f : toolbarPill.getAlpha(),
+                        root != null && root.getVisibility() == View.VISIBLE,
+                        toolbarPill != null
+                                && toolbarPill.getVisibility() == View.VISIBLE);
+                if (stuck) logLockDiag("STUCK-DETECTED-" + reason);
+                restoreUnlockChrome("force-" + reason);
+                if (stuck) logLockDiag("STUCK-HEALED-" + reason);
+            }
+            return;
+        }
+        unlockReconcileAttempts++;
+        logLockDiag("reconcile-" + reason);
+        if (retainedForLock || keyguardLocked || keyguardWindowHidden)
+            leaveKeyguardPrivacy();
+        // Reveal may have failed again inside leave; force one direct
+        // retry here so NOT_TOUCHABLE cannot strand the workspace.
+        if (LockRestorePolicy.shouldRetryReveal(canOpen, retainedForLock,
+                keyguardWindowHidden, unlockReconcileAttempts)) {
+            keyguardLocked = false;
+            if (setKeyguardWindowHidden(false)) {
+                retainedForLock = false;
+                setMirrorLayerVisible(true);
+                if (scene == ACTIVE) reassertSideTaskViews("unlock reconcile");
+            } else {
+                keyguardLocked = true;
+            }
+        }
+        if (!retainedForLock && !keyguardLocked && !keyguardWindowHidden) {
+            unlockReconcileAttempts = 0;
+            restoreUnlockChrome("reconcile-" + reason);
+        }
+        logLockDiag("reconcile-done-" + reason);
+        if (retainedForLock || keyguardLocked || keyguardWindowHidden)
+            scheduleUnlockReconcile("reconcile-retry");
     }
 
     /** Restore existing task parents before the retained overlay becomes visible. */
@@ -7343,6 +7704,26 @@ public final class MiStepHost {
             }
         }
         updateWorkspaceBackdropVisibility();
+        // Black-bar fix (generic): backdrop always spans the full runtime
+        // display and always paints (wallpaper, or opaque fallback tint
+        // with the main hole) so margins/gaps never show black behind.
+        if (globalBacking != null && layout != null && !layout.tabletLandscape) {
+            int[] bd = WorkspaceBackdropPolicy.backdropBounds(screenW, screenH);
+            FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(
+                    bd[2] - bd[0], bd[3] - bd[1]);
+            bp.leftMargin = bd[0];
+            bp.topMargin = bd[1];
+            globalBacking.setLayoutParams(bp);
+            if (wallpaperBackdrop == null || wallpaperBackdrop.isRecycled()) {
+                WallpaperCropDrawable fallback = new WallpaperCropDrawable(null,
+                        screenW, screenH, 0, 0,
+                        RenderGeometry.MAIN_TINT | 0xff000000);
+                fallback.setMainHole(workspaceMainHole(),
+                        RenderGeometry.radius(RenderGeometry.MAIN_RADIUS, screenW));
+                globalBacking.setBackground(fallback);
+                globalBacking.setAlpha(workspaceAlpha);
+            }
+        }
         if (wallpaperBackdrop == null || wallpaperBackdrop.isRecycled() || layout == null) {
             recordWallpaperBackdropApplied(backdropKey);
             return;
@@ -7552,13 +7933,26 @@ public final class MiStepHost {
                     } else if (scene == SUSPENDING || transferBusy || promotion != null || slot.promoting || slot.launching
                             || sideCompacting || sideDesktopRevealing || sideDismiss != null) {
                         main.postDelayed(() -> preannounceDesktopLaunch(binding), 32L);
-                    } else if (slot.windowMode == 6 && mayWriteSideSurface(slot)) {
-                        if (sideScrolling && slot.sideRow >= 0 && !sideRowInPlace(slot)) {
+                    } else if (slot.windowMode == 6 && !slot.carrier
+                            && controllerOwns(slot, slot.taskId, slot.taskToken)) {
+                        // v1.0.53: icon click pops the cell app straight
+                        // into main, NO swap (Home stays out of the cell,
+                        // cell empties). Still / non-current page / top
+                        // hidden face must not gate on mayWriteSideSurface.
+                        if (slot.index == SLOT_TOP) {
+                            if (slot.still) resumeStill(slot, true);
+                            log("desktop icon pops top task=" + taskId + " to main, no swap");
+                            releaseTopTask(true, true, null);
+                        } else if (sideScrolling && slot.sideRow >= 0 && !sideRowInPlace(slot)) {
                             revealSideTaskForDesktop(slot, binding);
                             return;
+                        } else {
+                            if (slot.still) resumeStill(slot, true);
+                            log("desktop icon pops side task=" + taskId
+                                    + " slot=" + slot.index + " row=" + slot.sideRow
+                                    + " to main, no swap");
+                            swapWithMain(slot.index, true);
                         }
-                        log("desktop host route uses real promotion task=" + taskId);
-                        onSlotTapped(slot.index);
                     }
                 } else queueSidePromotion(slot, true);
             } catch (Throwable unavailable) { log("desktop preannouncement rejected: " + unavailable); }
@@ -7603,9 +7997,12 @@ public final class MiStepHost {
                         row.putBoolean("sideClipped", slot.sideRow >= 0 && !slot.sideShown);
                         if (keepRecents && (scene != SUSPENDED || retainedOnExit)
                                 && windowModeOf(info) == 6) recents.add(row);
+                        // v1.0.53: publish still / non-current-page rows too;
+                        // exact token/pkg/user/mode6 is rechecked in
+                        // system_server before any interception.
                         if (active && scene == ACTIVE && screenOn && !keyguardLocked
-                                && !slot.frozen && !slot.promoting && !slot.launching
-                                && mayWriteSideSurface(slot)) rows.add(row);
+                                && !slot.frozen && !slot.carrier && !slot.promoting
+                                && !slot.launching && windowModeOf(info) == 6) rows.add(row);
                     }
                 } catch (Throwable unavailable) { log("desktop binding omitted: " + unavailable); }
             }
@@ -7646,7 +8043,7 @@ public final class MiStepHost {
                 topInput.putFloat("left", geometry.left);
                 topInput.putFloat("top", geometry.top);
                 state.putBundle("topInput", topInput);
-                if (upper.pkg != null && mayWriteSideSurface(upper)) {
+                if (upper.pkg != null && !upper.carrier && upper.windowMode == 6) {
                     android.os.Bundle launch = new android.os.Bundle(topInput);
                     launch.putString("package", upper.pkg);
                     launch.putLong("scene", epoch);
@@ -7680,9 +8077,17 @@ public final class MiStepHost {
             return;
         }
         Slot match = slots[sideIndex + 1];
-        if (match.index == SLOT_TOP) return; // The original launch has already started.
+        if (match.index == SLOT_TOP) {
+            // v1.0.53: pop top app into main, no swap, top empties.
+            if (match.still) resumeStill(match, true);
+            log("desktop icon pops top task package=" + pkg + " task=" + match.taskId
+                    + " to main, no swap");
+            releaseTopTask(true, true, null);
+            return;
+        }
         log("desktop icon selected side task package=" + pkg + " slot=" + match.index
-                + " task=" + match.taskId + "; promote existing task");
+                + " task=" + match.taskId + "; pop to main, no swap");
+        if (match.still) resumeStill(match, true);
         queueSidePromotion(match, true);
     }
 
@@ -7847,8 +8252,8 @@ public final class MiStepHost {
 
 
     private MiStepLayout makeAdaptiveLayout(boolean right) {
-        android.util.DisplayMetrics metrics = ctx.getResources().getDisplayMetrics();
-        return MiStepLayout.of(screenW, screenH, right, metrics.density, DeviceProfile.isTablet(ctx));
+        return MiStepLayout.of(screenW, screenH, right, screenDensityDpi / 160f,
+                DeviceProfile.isTablet(ctx));
     }
 
 
@@ -8064,7 +8469,7 @@ public final class MiStepHost {
             int[] b=layout.cellBounds(slotIndex-1);return b[3]-b[1];
         }
         int top = sideSegmentTop(slotIndex);
-        int bottom = slotIndex >= CELL_SLOT_COUNT - 1 ? screenH - layout.bottomReserve : layout.cellBounds(slotIndex - 1)[3];
+        int bottom = slotIndex >= CELL_SLOT_COUNT - 1 ? screenH - layout.bottomReserve - layout.dotsReserve : layout.cellBounds(slotIndex - 1)[3];
         return Math.max(1, bottom - top);
     }
 
@@ -8104,6 +8509,9 @@ public final class MiStepHost {
     }
 
     private boolean trackSideScroll(MotionEvent event) {
+        // v1.0.40: single-finger side scrolling disabled; paging is
+        // two-finger only so dismiss/drag/long-press keep their gestures.
+        if (true) return false;
         final int action = event.getActionMasked();
         // A fired long press owns this stream: side scroll must not
         // capture the vertical drag moves (side<->side drag in
@@ -8192,20 +8600,524 @@ public final class MiStepHost {
     }
 
     private int maxSideOffset() {
-        int rows = layout.cellCount;
-        for (int i = sideOrder.size() - 1; i >= 0; i--) {
-            Slot slot = sideOrder.get(i);
-            if (slot.occupied || slot.launching || slot.promoting) {
-                // Include one ready empty row after the final task.
-                rows = Math.max(rows, Math.min(sideOrder.size(), i + 2));
-                break;
-            }
+        return SidePagePolicy.pageOffsetRows(sidePageCount - 1, layout.cellCount);
+    }
+
+    private int currentSidePage() {
+        return layout == null ? 0
+                : SidePagePolicy.pageOfOffset(sideOffset, layout.cellCount,
+                        sidePageCount);
+    }
+
+    private void syncLayoutPageCount() {
+        if (layout != null) layout.sidePageCount = sidePageCount;
+    }
+
+    private void updateSidePageIndicator() {
+        syncLayoutPageCount();
+        if (topBar != null) topBar.setSidePageLabel(null);
+        ensurePageDots();
+        if (pageDots != null) pageDots.invalidate();
+    }
+
+    /** v1.0.41 page dots in the strip freed under the lifted cells. */
+    private void ensurePageDots() {
+        if (root == null || layout == null || layout.tabletLandscape) return;
+        if (pageDots == null) {
+            pageDots = new View(ctx) {
+                private float downX, downY;
+                private boolean longFired;
+                private final Runnable longPress = () -> {
+                    longFired = true;
+                    showPagePopup();
+                };
+                @Override protected void onDraw(android.graphics.Canvas canvas) {
+                    super.onDraw(canvas);
+                    int count = SidePagePolicy.dotCount(sidePageCount);
+                    int current = Math.min(currentSidePage(), count - 1);
+                    float r = Math.max(3f, getHeight() * 0.16f);
+                    float gap = r * 3.2f;
+                    float cx = getWidth() / 2f - gap * (count - 1) / 2f;
+                    android.graphics.Paint paint = new android.graphics.Paint(
+                            android.graphics.Paint.ANTI_ALIAS_FLAG);
+                    for (int i = 0; i < count; i++) {
+                        paint.setColor(i == current ? 0xffffffff : 0x66ffffff);
+                        canvas.drawCircle(cx + gap * i, getHeight() / 2f,
+                                i == current ? r * 1.25f : r, paint);
+                    }
+                }
+                @Override public boolean onTouchEvent(MotionEvent event) {
+                    switch (event.getActionMasked()) {
+                        case MotionEvent.ACTION_DOWN:
+                            downX = event.getX(); downY = event.getY();
+                            longFired = false;
+                            removeCallbacks(longPress);
+                            postDelayed(longPress,
+                                    ViewConfiguration.getLongPressTimeout());
+                            return true;
+                        case MotionEvent.ACTION_MOVE: {
+                            float dx = event.getX() - downX;
+                            float dy = event.getY() - downY;
+                            int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+                            if (Math.abs(dx) > slop || Math.abs(dy) > slop)
+                                removeCallbacks(longPress);
+                            // v1.0.46: dots slide follows the finger,
+                            // push-and-squeeze, stops where it stops.
+                            if (!longFired && sidePageCount > 1
+                                    && Math.abs(dx) > slop
+                                    && Math.abs(dx) > Math.abs(dy)) {
+                                if (!pageDragActive)
+                                    beginPageDrag(downX, event.getEventTime());
+                                movePageDrag(event.getX(), event.getEventTime());
+                            }
+                            return true;
+                        }
+                        case MotionEvent.ACTION_UP: {
+                            removeCallbacks(longPress);
+                            if (pageDragActive) settlePageDrag(false);
+                            return true;
+                        }
+                        default:
+                            removeCallbacks(longPress);
+                            if (pageDragActive) settlePageDrag(true);
+                            return true;
+                    }
+                }
+            };
+            pageDots.setContentDescription("侧栏页码，左右滑切换，长按管理页");
+            root.addView(pageDots);
         }
-        return rows - layout.cellCount;
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                layout.cellWidth, Math.max(1, layout.dotsReserve));
+        params.leftMargin = layout.cellX;
+        params.topMargin = layout.sideViewportBottom;
+        pageDots.setLayoutParams(params);
+        pageDots.bringToFront();
+    }
+
+    /** v1.0.42 page manager: long-press dots. Rows jump to a page, the
+     *  x closes that page (later pages shift forward), bottom + adds a
+     *  page (max 6) -- the only way pages are added. Near-opaque panel,
+     *  all touches intercepted so nothing falls through to windows. */
+    private void showPagePopup() {
+        if (root == null || layout == null || closingSidePage) return;
+        hidePageClosePopup();
+        pagePopupOpen = true;
+        FrameLayout popup = new FrameLayout(ctx);
+        popup.setBackgroundColor(0x40000000);
+        popup.setClickable(true);
+        popup.setOnTouchListener((v, e) -> {
+            if (e.getActionMasked() == MotionEvent.ACTION_UP)
+                hidePageClosePopup();
+            return true;
+        });
+        // v1.0.43: same tone as the custom quick-apps page (light glass
+        // panel, dark text, pale row cards, large radius).
+        FrameLayout panel = new FrameLayout(ctx);
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable(
+                        android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                        new int[]{0xfaf6f8fb, 0xf5e9eef5});
+        bg.setCornerRadius(dp(28));
+        bg.setStroke(Math.max(1, dp(1)), 0xccffffff);
+        panel.setBackground(bg);
+        panel.setClickable(true);
+        panel.setOnTouchListener((v, e) -> true);
+        int pad = dp(14), rowH = dp(56), gap = dp(8);
+        int panelW = Math.min(dp(248), screenW - dp(32));
+        int current = currentSidePage();
+        TextView title = new TextView(ctx);
+        title.setText("页面");
+        title.setTextColor(0xff14181d);
+        title.setTextSize(20f);
+        title.setTypeface(android.graphics.Typeface.create(
+                "sans-serif-medium", android.graphics.Typeface.NORMAL));
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(-1, dp(44));
+        tp.leftMargin = pad + dp(6); tp.topMargin = pad;
+        panel.addView(title, tp);
+        int rowsTop = pad + dp(44);
+        for (int i = 0; i < sidePageCount; i++) {
+            final int page = i;
+            boolean isCurrent = page == current;
+            android.graphics.drawable.GradientDrawable card =
+                    new android.graphics.drawable.GradientDrawable();
+            card.setColor(isCurrent ? 0xffd9e9fb : 0xffeef1f5);
+            card.setCornerRadius(dp(18));
+            TextView item = new TextView(ctx);
+            item.setText((isCurrent ? "● " : "○ ") + "第" + (page + 1) + "页");
+            item.setTextColor(0xff1a1d21);
+            item.setTextSize(16f);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setPadding(dp(18), 0, dp(52), 0);
+            item.setBackground(card);
+            item.setClickable(true);
+            item.setOnClickListener(v -> {
+                hidePageClosePopup();
+                requestSidePage(page, Integer.compare(page, currentSidePage()));
+            });
+            FrameLayout.LayoutParams ip = new FrameLayout.LayoutParams(
+                    panelW - pad * 2, rowH);
+            ip.leftMargin = pad;
+            ip.topMargin = rowsTop + i * (rowH + gap);
+            panel.addView(item, ip);
+            TextView close = new TextView(ctx);
+            close.setText("✕");
+            close.setTextSize(15f);
+            close.setGravity(Gravity.CENTER);
+            boolean enabled = sidePageCount > 1;
+            close.setTextColor(enabled ? 0xff5a636e : 0x445a636e);
+            android.graphics.drawable.GradientDrawable circle =
+                    new android.graphics.drawable.GradientDrawable();
+            circle.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            circle.setColor(0x14000000);
+            close.setBackground(circle);
+            close.setClickable(enabled);
+            if (enabled) close.setOnClickListener(v -> {
+                reopenPagePopup = true;
+                hidePageClosePopup();
+                closeSidePage(page);
+            });
+            FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(dp(34), dp(34));
+            cp.leftMargin = panelW - pad - dp(42);
+            cp.topMargin = rowsTop + i * (rowH + gap) + (rowH - dp(34)) / 2;
+            panel.addView(close, cp);
+        }
+        TextView add = new TextView(ctx);
+        boolean canAdd = SidePagePolicy.canAddPage(sidePageCount);
+        add.setText("＋");
+        add.setTextSize(22f);
+        add.setGravity(Gravity.CENTER);
+        add.setTextColor(canAdd ? 0xff1677ff : 0x441677ff);
+        android.graphics.drawable.GradientDrawable addCard =
+                new android.graphics.drawable.GradientDrawable();
+        addCard.setColor(0xffffffff);
+        addCard.setCornerRadius(dp(18));
+        add.setBackground(addCard);
+        add.setClickable(canAdd);
+        if (canAdd) add.setOnClickListener(v -> {
+            hidePageClosePopup();
+            addSidePage();
+        });
+        FrameLayout.LayoutParams ap = new FrameLayout.LayoutParams(
+                panelW - pad * 2, rowH);
+        ap.leftMargin = pad;
+        ap.topMargin = rowsTop + sidePageCount * (rowH + gap);
+        panel.addView(add, ap);
+        int panelH = ap.topMargin + rowH + pad;
+        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(panelW, panelH);
+        pp.leftMargin = Math.max(dp(12),
+                Math.min(screenW - panelW - dp(12),
+                        layout.cellX + layout.cellWidth / 2 - panelW / 2));
+        pp.topMargin = Math.max(layout.topStrip,
+                layout.sideViewportBottom - panelH - dp(8));
+        popup.addView(panel, pp);
+        pageClosePopup = popup;
+        popup.setElevation(dp(24));
+        root.addView(popup, new FrameLayout.LayoutParams(-1, -1));
+        popup.bringToFront();
+        refreshHostTouchRegion(true);
+    }
+
+    private void hidePageClosePopup() {
+        boolean wasOpen = pagePopupOpen;
+        pagePopupOpen = false;
+        if (pageClosePopup != null && root != null)
+            root.removeView(pageClosePopup);
+        pageClosePopup = null;
+        if (wasOpen) refreshHostTouchRegion(true);
+    }
+
+    /** Only page-adding path (popup +): build the new page's real
+     *  TaskViews first, then slide to it. */
+    private void addSidePage() {
+        if (layout == null || !SidePagePolicy.canAddPage(sidePageCount)
+                || !canMoveSideRows()) return;
+        int page = sidePageCount;
+        logSidePageDiag("add-before");
+        sidePageCount++;
+        syncLayoutPageCount();
+        desiredSideRows = Math.max(desiredSideRows,
+                SidePagePolicy.rowsForPage(page, layout.cellCount));
+        updateSidePageIndicator();
+        // v1.0.46: page count feeds the wrap/near math; relayout and
+        // reconcile the visible page now so existing windows never
+        // sit transparent while the new rows are being built.
+        layoutSideViewport(true);
+        reconcileCurrentSidePage("add-after");
+        log("side page added pages=" + sidePageCount);
+        if (sideOrder.size() < desiredSideRows) {
+            pendingSidePage = page;
+            appendSideRow();
+        } else {
+            switchSidePage(page, 1);
+        }
+    }
+
+    /** Close a page: its apps return to background (not killed, same
+     *  handback as swipe-remove), later pages shift forward, the freed
+     *  empty slots park at the end for reuse. */
+    private void closeSidePage(int closed) {
+        if (closingSidePage || sidePageCount <= 1 || layout == null
+                || closed < 0 || closed >= sidePageCount
+                || !canMoveSideRows()) return;
+        int cellCount = layout.cellCount;
+        int from = closed * cellCount;
+        if (from >= sideOrder.size()) return;
+        java.util.ArrayList<Slot> pageSlots = new java.util.ArrayList<>(
+                sideOrder.subList(from,
+                        Math.min(sideOrder.size(), from + cellCount)));
+        closingSidePage = true;
+        logSidePageDiag("close-before");
+        closeSidePageSlots(pageSlots, 0, () -> {
+            closingSidePage = false;
+            sideOrder.removeAll(pageSlots);
+            sideOrder.addAll(pageSlots);
+            int current = SidePagePolicy.pageAfterClose(
+                    currentSidePage(), closed, sidePageCount);
+            sidePageCount--;
+            syncLayoutPageCount();
+            desiredSideRows = Math.min(desiredSideRows,
+                    SidePagePolicy.rowsForPage(sidePageCount - 1, cellCount));
+            pendingSidePage = -1;
+            cancelSideAnimator();
+            sideOffset = SidePagePolicy.pageOffsetRows(current, cellCount);
+            mapSideSlots((int) sideOffset);
+            layoutSideViewport(true);
+            updateSidePageIndicator();
+            reconcileCurrentSidePage("close-after");
+            log("side page closed=" + (closed + 1)
+                    + " pages=" + sidePageCount + " current=" + (current + 1));
+            if (reopenPagePopup) { reopenPagePopup = false; showPagePopup(); }
+        });
+    }
+
+    private void closeSidePageSlots(java.util.List<Slot> pageSlots, int index,
+                                    Runnable done) {
+        if (index >= pageSlots.size()) { done.run(); return; }
+        Slot slot = pageSlots.get(index);
+        if (!slot.occupied || slot.taskId < 0 || slot.taskToken == null
+                || slot.controller == null) {
+            closeSidePageSlots(pageSlots, index + 1, done);
+            return;
+        }
+        final int taskId = slot.taskId;
+        returnToSystem(slot, false, () -> {
+            if (slot.taskId == taskId) clearSlot(slot);
+            closeSidePageSlots(pageSlots, index + 1, done);
+        }, error -> {
+            log("close page handback stopped task=" + taskId + ": " + error);
+            closeSidePageSlots(pageSlots, index + 1, done);
+        });
+    }
+
+    /** Two-finger horizontal swipe inside the side column switches page.
+     *  v1.0.46 finger-follow: displacement maps directly to page
+     *  progress (push-and-squeeze like the top roll), finger stops =
+     *  animation stops; release settles by distance/velocity. */
+    private boolean trackSidePageGesture(MotionEvent event) {
+        final int action = event.getActionMasked();
+        if (layout == null || layout.tabletLandscape || !sideScrolling) {
+            pageGestureArmed = pageGestureFired = false;
+            if (pageDragActive) settlePageDrag(true);
+            return false;
+        }
+        if (action == MotionEvent.ACTION_POINTER_DOWN && event.getPointerCount() == 2
+                && scene == ACTIVE && screenOn && !keyguardLocked
+                && dragSlot == null
+                && isInSideViewport(event.getX(0), event.getY(0))
+                && isInSideViewport(event.getX(1), event.getY(1))) {
+            // v1.0.47: a second finger in the side column is a paging
+            // intent even if the first finger already armed a long-press
+            // drag or started an outward dismiss; requiring those to be
+            // idle made paging intermittently unresponsive (stuck).
+            if (dragArmedSlot != null) cancelDragSwap("page-gesture");
+            if (sideDismiss != null && sideDismiss.isTracking())
+                sideDismiss.settle(false);
+            pageGestureArmed = true;
+            pageGestureFired = false;
+            pageGestureStartX = (event.getX(0) + event.getX(1)) / 2f;
+            pageGestureStartY = (event.getY(0) + event.getY(1)) / 2f;
+            return false;
+        }
+        if (!pageGestureArmed) return false;
+        if (action == MotionEvent.ACTION_MOVE && event.getPointerCount() >= 2) {
+            float cx = (event.getX(0) + event.getX(1)) / 2f;
+            float cy = (event.getY(0) + event.getY(1)) / 2f;
+            float dx = cx - pageGestureStartX;
+            float dy = cy - pageGestureStartY;
+            int slop = ViewConfiguration.get(ctx).getScaledTouchSlop();
+            if (sidePageCount > 1 && Math.abs(dx) > slop
+                    && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                if (!pageDragActive) {
+                    pageGestureFired = true;
+                    beginPageDrag(pageGestureStartX, event.getEventTime());
+                }
+                movePageDrag(cx, event.getEventTime());
+            }
+            return pageGestureFired;
+        }
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+                || action == MotionEvent.ACTION_POINTER_UP) {
+            boolean consumed = pageGestureFired;
+            if (pageDragActive && (action != MotionEvent.ACTION_POINTER_UP
+                    || event.getPointerCount() <= 2))
+                settlePageDrag(action == MotionEvent.ACTION_CANCEL);
+            if (event.getPointerCount() <= 2) pageGestureArmed = pageGestureFired = false;
+            return consumed;
+        }
+        return pageGestureFired;
+    }
+
+    private float pageDragWidthPx() {
+        return layout == null ? 1f : layout.cellWidth + layout.gap;
+    }
+
+    /** v1.0.48 diagnostics for the occupied-window jump/stuck report:
+     *  gesture phase, offset and every attached occupied row's rect,
+     *  view squeeze and leash scale. Lands in the runtime log, so an
+     *  exported diagnostic bundle shows where the state machine sat. */
+    private void logSidePageDiag(String phase) {
+        StringBuilder sb = new StringBuilder("side page diag ").append(phase)
+                .append(" offset=").append(sideOffset)
+                .append(" page=").append(currentSidePage() + 1)
+                .append('/').append(sidePageCount)
+                .append(" drag=").append(pageDragActive)
+                .append(" anim=").append(sidePageAnim != null)
+                .append(" mainOnRight=").append(mainOnRight);
+        for (Slot slot : sideOrder) {
+            if (!slot.occupied) continue;
+            sb.append(" [row").append(slot.sideRow)
+                    .append(" rect=").append(java.util.Arrays.toString(slot.rect))
+                    .append(" viewAlpha=").append(slot.view == null ? -1f
+                            : slot.view.getAlpha())
+                    .append(" viewScaleX=").append(slot.view == null ? -1f
+                            : slot.view.getScaleX())
+                    .append(" leashK=").append(slot.scaleApplied)
+                    .append(" wantK=").append(scaleFor(slot))
+                    .append(" shown=").append(slot.sideShown)
+                    .append(" prepared=").append(slot.sidePrepared)
+                    .append(" taskVisible=").append(slot.taskVisible)
+                    .append(']');
+        }
+        log(sb.toString());
+    }
+
+    private void beginPageDrag(float startX, long time) {
+        // v1.0.47: take over from wherever a settle animation currently
+        // is instead of snapping back to the seated page offset (that
+        // rebase made occupied windows jump when a fast repeat swipe
+        // interrupted the previous settle).
+        pageDragActive = true;
+        cancelSideAnimator();
+        // Virtual page (may be -1 or sidePageCount during a wrap
+        // settle) so progress/target stay continuous with sideOffset.
+        pageDragStartPage = Math.round(sideOffset / (float) layout.cellCount);
+        pageDragStartOffset = sideOffset;
+        pageDragStartX = pageDragLastX = startX;
+        pageDragVelocity = 0f;
+        pageDragLastTime = time;
+        pageDragDiagOffset = sideOffset;
+        logSidePageDiag("drag-begin");
+    }
+
+    private void movePageDrag(float x, long time) {
+        if (!pageDragActive || layout == null) return;
+        if (time > pageDragLastTime) {
+            float measured = (x - pageDragLastX) * 1000f / (time - pageDragLastTime);
+            pageDragVelocity = pageDragVelocity * 0.35f
+                    + Math.max(-4000f, Math.min(4000f, measured)) * 0.65f;
+        }
+        pageDragLastX = x;
+        pageDragLastTime = time;
+        setSideOffset(SidePagePolicy.dragOffsetRows(pageDragStartOffset,
+                x - pageDragStartX, pageDragWidthPx(), layout.cellCount));
+        if (Math.abs(sideOffset - pageDragDiagOffset) >= 0.75f) {
+            pageDragDiagOffset = sideOffset;
+            logSidePageDiag("drag-move");
+        }
+        if (pageDots != null) pageDots.invalidate();
+    }
+
+    private void settlePageDrag(boolean cancelled) {
+        if (!pageDragActive) return;
+        pageDragActive = false;
+        if (layout == null) return;
+        // Progress is measured from the start page's seated offset, so
+        // a drag that interrupted a settle mid-flight still settles by
+        // where it actually is, not by this drag's travel alone.
+        float progress = (sideOffset - SidePagePolicy.pageOffsetRows(
+                pageDragStartPage, layout.cellCount)) / layout.cellCount;
+        int page = cancelled ? pageDragStartPage
+                : SidePagePolicy.settlePage(pageDragStartPage, progress,
+                        pageDragVelocity, pageDragWidthPx(), sidePageCount);
+        int direction = page == pageDragStartPage ? 0
+                : progress > 0 ? 1 : -1;
+        // Settle only ever lands on the start page or an adjacent one;
+        // stepping from the virtual start page keeps wrap settles
+        // sliding the same way instead of reversing across all pages.
+        int virtual = pageDragStartPage + direction;
+        int target = SidePagePolicy.pageOffsetRows(virtual, layout.cellCount);
+        float remaining = Math.abs(target - sideOffset) / layout.cellCount;
+        log("side page drag settle page=" + (page + 1) + "/" + sidePageCount
+                + " progress=" + progress + " velocity=" + pageDragVelocity);
+        logSidePageDiag("drag-settle");
+        updateSidePageIndicator();
+        animateSideOffset(target, SidePagePolicy.settleDurationMs(remaining), () -> {
+            sideOffset = SidePagePolicy.pageOffsetRows(page, layout.cellCount);
+            mapSideSlots((int) sideOffset);
+            layoutSideViewport(true);
+            commitSideScrollPosition();
+            logSidePageDiag("drag-settled");
+            if (compactPending) requestCompaction();
+        });
+    }
+
+    private void requestSidePage(int page, int direction) {
+        if (layout == null || page < 0 || page >= sidePageCount
+                || !canMoveSideRows()
+                || page == currentSidePage() && pendingSidePage < 0) {
+            updateSidePageIndicator();
+            return;
+        }
+        int rows = SidePagePolicy.rowsForPage(page, layout.cellCount);
+        if (sideOrder.size() < rows) {
+            // Rows for an existing page (e.g. after close/reuse): create
+            // real TaskViews first, switch only when every row exists.
+            desiredSideRows = Math.max(desiredSideRows, rows);
+            pendingSidePage = page;
+            pendingSideDirection = direction;
+            appendSideRow();
+            return;
+        }
+        switchSidePage(page, direction);
+    }
+
+    private void switchSidePage(int page, int direction) {
+        pendingSidePage = -1;
+        syncLayoutPageCount();
+        int current = currentSidePage();
+        int virtual = Math.round(sideOffset / (float) layout.cellCount)
+                + SidePagePolicy.virtualTargetPage(
+                        current, page, direction, sidePageCount) - current;
+        int target = SidePagePolicy.pageOffsetRows(virtual, layout.cellCount);
+        log("side page switch to " + (page + 1) + "/" + sidePageCount
+                + " offset=" + sideOffset + "->" + target);
+        updateSidePageIndicator();
+        // Same clock/curve/duration as the top roll (VsyncAnim 420ms
+        // smootherstep); wrap slides keep their direction, then rebase.
+        animateSideOffset(target, LiveSwapGeometry.ANIM_MS, () -> {
+            sideOffset = SidePagePolicy.pageOffsetRows(page, layout.cellCount);
+            mapSideSlots((int) sideOffset);
+            layoutSideViewport(true);
+            commitSideScrollPosition();
+            if (compactPending) requestCompaction();
+        });
     }
 
     private void setSideOffset(float offset) {
-        float next = Math.min(maxSideOffset(), Math.max(0f, offset));
+        float next = Math.min(maxSideOffset() + layout.cellCount,
+                Math.max(-(float) layout.cellCount, offset));
         if (next == sideOffset) return;
         sideOffset = next;
         layoutSideViewport(false);
@@ -8215,6 +9127,31 @@ public final class MiStepHost {
         android.animation.ValueAnimator animator = sideScrollAnimator;
         sideScrollAnimator = null;
         if (animator != null) animator.cancel();
+        if (sidePageAnim != null) {
+            sidePageAnim.cancel(); sidePageAnim = null;
+            // v1.0.47: cancelling a settle must not strand the column
+            // half-squeezed. If nothing supersedes it (new animation or
+            // finger drag, both set synchronously by callers), settle
+            // to the nearest page on the next main-loop turn.
+            if (root != null) root.post(() -> {
+                if (sidePageAnim != null || pageDragActive || layout == null
+                        || layout.tabletLandscape || !sideScrolling) return;
+                int nearest = Math.round(sideOffset / (float) layout.cellCount)
+                        * layout.cellCount;
+                if (sideOffset != nearest) animateSideOffset(nearest,
+                        SidePagePolicy.settleDurationMs(
+                                Math.abs(nearest - sideOffset) / layout.cellCount),
+                        () -> {
+                            int page = SidePagePolicy.pageOfOffset(
+                                    sideOffset, layout.cellCount, sidePageCount);
+                            sideOffset = SidePagePolicy.pageOffsetRows(
+                                    page, layout.cellCount);
+                            mapSideSlots((int) sideOffset);
+                            layoutSideViewport(true);
+                            commitSideScrollPosition();
+                        });
+            });
+        }
         if (sideFlingFrame != null) {
             if (root != null) root.removeCallbacks(sideFlingFrame);
             sideFlingFrame = null;
@@ -8229,7 +9166,8 @@ public final class MiStepHost {
     }
 
     private boolean isSideMotionRunning() {
-        return sideScrollAnimator != null || sideFlingFrame != null || sideDesktopRevealing;
+        return sideScrollAnimator != null || sidePageAnim != null
+                || sideFlingFrame != null || sideDesktopRevealing;
     }
 
     private void recycleSideVelocity() {
@@ -8282,27 +9220,38 @@ public final class MiStepHost {
     }
 
     private void animateSideOffset(int target, long duration, Runnable done) {
-        if (sideOffset == target || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
+        if (sideOffset == target) {
             setSideOffset(target);
             done.run();
             return;
         }
-        android.animation.ValueAnimator animator = android.animation.ValueAnimator.ofFloat(sideOffset, target);
-        sideScrollAnimator = animator;
-        animator.setDuration(duration);
-        animator.setInterpolator(new android.view.animation.DecelerateInterpolator());
-        animator.addUpdateListener(frame -> {
-            if (sideScrollAnimator == animator && canMoveSideRows())
-                setSideOffset((float) frame.getAnimatedValue());
-        });
-        animator.addListener(new android.animation.AnimatorListenerAdapter() {
-            @Override public void onAnimationEnd(android.animation.Animator animation) {
-                if (sideScrollAnimator != animator) return;
-                sideScrollAnimator = null;
-                done.run();
-            }
-        });
-        animator.start();
+        cancelSideAnimator();
+        final float from = sideOffset;
+        VsyncAnim.Handle[] holder = new VsyncAnim.Handle[1];
+        holder[0] = VsyncAnim.start("side-page", duration,
+                fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                fraction -> {
+                    // No canMoveSideRows gate: a transient busy flag
+                    // mid-settle froze the column half-squeezed.
+                    if (sidePageAnim == holder[0])
+                        setSideOffset(from + (target - from) * fraction);
+                },
+                () -> {
+                    if (sidePageAnim != holder[0]) return;
+                    sidePageAnim = null;
+                    done.run();
+                }, null);
+        sidePageAnim = holder[0];
+        // Watchdog: if vsync callbacks stop (host churn), force the
+        // settle to land instead of leaving windows stuck squeezed.
+        if (root != null) root.postDelayed(() -> {
+            if (sidePageAnim != holder[0]) return;
+            logSidePageDiag("settle-watchdog");
+            sidePageAnim = null;
+            holder[0].cancel();
+            setSideOffset(target);
+            done.run();
+        }, duration + 600L);
     }
 
     private void finishSideScroll() {
@@ -8316,6 +9265,21 @@ public final class MiStepHost {
         if (compactPending) requestCompaction();
     }
 
+    /** Current-page occupied rows must never sit transparent after an
+     *  add/close/jump/settle, whatever edge did or did not fire. */
+    private void reconcileCurrentSidePage(String reason) {
+        if (layout == null || scene != ACTIVE) return;
+        for (Slot slot : sideOrder) {
+            if (!slot.occupied || slot.still || !slot.sideShown) continue;
+            updateHint(slot);
+            if (!slot.taskVisible) {
+                slot.visibilityRepair.reset();
+                scheduleSideVisibilityRepair(slot, true);
+            }
+        }
+        logSidePageDiag(reason);
+    }
+
     private void commitSideScrollPosition() {
         if (sideScrolling) {
             sideOffset = Math.min(maxSideOffset(), Math.round(sideOffset));
@@ -8326,7 +9290,26 @@ public final class MiStepHost {
             layoutSideViewport(true);
         }
         publishDesktopSideTasks();
+        updateSidePageIndicator();
+        reconcileCurrentSidePage("settle-reconcile");
+        for (Slot slot : sideAttached) {
+            ensureCellBackground(slot);
+            // v1.0.48: settle always reasserts the full cell leash
+            // scale; a mid-slide reapply must never strand a task
+            // at a squeezed scale.
+            if (slot.occupied && slot.sideShown) reapplyScale(slot);
+        }
         log("side scroll settled row=" + (int) sideOffset + describeTasks());
+    }
+
+    /** Settled (no page motion) and fully inside the side viewport. */
+    private boolean sideRowSettledInViewport(Slot slot) {
+        return layout != null && !sideCaptured && !isSideMotionRunning()
+                && slot.rect != null
+                && slot.rect[0] >= layout.sideViewportLeft
+                && slot.rect[2] <= layout.sideViewportRight
+                && slot.rect[1] >= layout.sideViewportTop
+                && slot.rect[3] <= layout.sideViewportBottom;
     }
 
     private boolean sideRowInPlace(Slot slot) {
@@ -8340,8 +9323,11 @@ public final class MiStepHost {
         final FrameLayout host = root;
         final int old = Math.round(sideOffset);
         final long epoch = sceneEpoch;
-        final int target = Math.min(maxSideOffset(), Math.max(0,
-                Math.min(slot.sideRow, Math.max(old, slot.sideRow - layout.cellCount + 1))));
+        final int revealPage = SidePagePolicy.pageOfRow(slot.sideRow, layout.cellCount);
+        sidePageCount = Math.max(sidePageCount,
+                Math.min(SidePagePolicy.MAX_PAGES, revealPage + 1));
+        syncLayoutPageCount();
+        final int target = SidePagePolicy.pageOffsetRows(revealPage, layout.cellCount);
         cancelSideAnimator();
         recycleSideVelocity();
         sideArmed = sideCaptured = false;
@@ -8412,10 +9398,7 @@ public final class MiStepHost {
                     applySideRow(slot, sideOffset, false);
                 }
             }
-            int start = (int) Math.floor(sideOffset);
-            int first = Math.max(0, start - 2);
-            int end = Math.min(sideOrder.size(), start + layout.cellCount + 3);
-            for (int i = first; i < end; i++) applySideRow(sideOrder.get(i), sideOffset, true);
+            for (Slot slot : sideOrder) applySideRow(slot, sideOffset, true);
         }
         root.invalidate();
     }
@@ -8540,8 +9523,12 @@ public final class MiStepHost {
     }
 
     private boolean nearSideViewport(int row, float offset) {
-        int start = (int) Math.floor(offset);
-        return row >= start - 2 && row < start + layout.cellCount + 3;
+        if (layout.tabletLandscape || sidePageCount <= 1) {
+            int start = (int) Math.floor(offset);
+            return row >= start - 2 && row < start + layout.cellCount + 3;
+        }
+        return SidePagePolicy.nearPage(row, offset, layout.cellCount,
+                sidePageCount);
     }
 
     private boolean clipToSideViewport(Rect rect) {
@@ -8578,10 +9565,36 @@ public final class MiStepHost {
             int visibility = near ? View.VISIBLE : View.INVISIBLE;
             if (slot.view.getVisibility() != visibility) slot.view.setVisibility(visibility);
         }
-        if (changed || preparationChanged) updateHint(slot);
+        // v1.0.46: a shown occupied row whose view alpha was left at 0
+        // (add-page race) stayed transparent until the next page add;
+        // any layout pass now reconciles it instead of trusting the
+        // unchanged shown/prepared flags.
+        boolean alphaStuck = shown && slot.occupied && !slot.still
+                && slot.view != null && slot.view.getAlpha() == 0f
+                && workspaceAlpha > 0f && scene == ACTIVE;
+        if (changed || preparationChanged || alphaStuck) updateHint(slot);
         else if (shown) refreshEmptyHintBackdrop(slot);
         if (preparing && slot.occupied) reapplyScale(slot);
-        if (preparing && slot.occupied && !slot.taskVisible) {
+        // v1.0.48 self-heal: a seated occupied row whose leash scale
+        // is not the full cell scale (stale squeezed value from any
+        // mid-slide reapply) gets restored on the next layout pass
+        // instead of staying a narrow strip until the next page add.
+        if (shown && slot.occupied && !slot.still && layout != null
+                && !layout.tabletLandscape
+                && rect[2] - rect[0] >= layout.cellWidth
+                && slot.scaleApplied > 0f
+                && Math.abs(slot.scaleApplied - scaleFor(slot)) > 0.0005f) {
+            log("side row scale heal row=" + slot.sideRow
+                    + " leashK=" + slot.scaleApplied
+                    + " wantK=" + scaleFor(slot));
+            reapplyScale(slot);
+        }
+        // v1.0.49: with 2 pages both stay prepared, so returning to
+        // page 1 fired no preparing edge and its tasks (hidden while
+        // away) stayed transparent until adding a 3rd page created
+        // one. The shown edge must trigger the same unhide repair.
+        if (SidePagePolicy.needsVisibilityRepair(changed && shown, preparing,
+                slot.occupied, slot.still, slot.taskVisible)) {
             slot.visibilityRepair.reset();
             scheduleSideVisibilityRepair(slot, true);
         }
@@ -8592,11 +9605,27 @@ public final class MiStepHost {
         if (view == null) return;
         view.setX(rect[0]);
         view.setY(rect[1]);
+        // v1.0.46 push-and-squeeze: keep the view at full cell size and
+        // squeeze with scaleX around its left edge, so the task surface
+        // is transformed, not resized (resizing every frame churned
+        // the task config and flashed at settle).
+        int fullWidth = layout == null || layout.tabletLandscape
+                ? rect[2] - rect[0] : layout.cellWidth;
+        float scaleX = fullWidth > 0
+                ? Math.max(0.01f, (rect[2] - rect[0]) / (float) fullWidth) : 1f;
+        view.setPivotX(0f);
+        view.setPivotY(0f);
+        view.setScaleX(scaleX);
         android.view.ViewGroup.LayoutParams params = view.getLayoutParams();
-        if (params != null && (params.width != rect[2] - rect[0] || params.height != rect[3] - rect[1])) {
-            params.width = rect[2] - rect[0];
+        if (params != null && (params.width != fullWidth || params.height != rect[3] - rect[1])) {
+            params.width = fullWidth;
             params.height = rect[3] - rect[1];
             view.setLayoutParams(params);
+        }
+        if (crop != null && !crop.isEmpty() && scaleX != 1f) {
+            // Clip bounds are in unscaled local coordinates.
+            crop = new Rect(Math.round(crop.left / scaleX), crop.top,
+                    Math.round(crop.right / scaleX), crop.bottom);
         }
         view.setClipBounds(crop);
     }
@@ -8622,7 +9651,11 @@ public final class MiStepHost {
         sideScrolling = enabled;
         if (enabled) {
             int anchorRow = anchor.occupied ? sideOrder.indexOf(anchor) : requestedRow;
-            sideOffset = Math.min(maxSideOffset(), anchorRow);
+            int page = Math.min(sidePageCount - 1,
+                    SidePagePolicy.pageOfRow(Math.max(anchorRow, Math.round(previousOffset)), layout.cellCount));
+            // Keep the page the user is on; compaction must not yank pages.
+            page = wasScrolling ? Math.min(sidePageCount - 1, currentSidePage()) : page;
+            sideOffset = SidePagePolicy.pageOffsetRows(page, layout.cellCount);
         } else {
             if (wasScrolling || anchor.occupied)
                 savedSideOffset = anchor.occupied ? sideOrder.indexOf(anchor) : requestedRow;
@@ -8631,7 +9664,10 @@ public final class MiStepHost {
         mapSideSlots((int) sideOffset);
         layoutSideViewport(true);
         Slot last = sideOrder.get(sideOrder.size() - 1);
-        if (enabled && last.occupied) appendSideRow();
+        if (enabled && last.occupied
+                && sideOrder.size() < SidePagePolicy.rowsForPage(
+                        sidePageCount - 1, layout.cellCount)) appendSideRow();
+        updateSidePageIndicator();
         return true;
     }
 
@@ -8668,6 +9704,7 @@ public final class MiStepHost {
 
     private void appendSideRow() {
         if (pendingSideView != null) return;
+        if (layout != null && sideOrder.size() >= SidePagePolicy.maxRows(layout.cellCount)) return;
         final Object request = new Object();
         pendingSideView = request;
         try {
@@ -8699,6 +9736,9 @@ public final class MiStepHost {
         sideOrder.add(owner);
         slots = expanded;
         if (onTaskViewCreated(owner, taskView, false)) {
+            if (sideOrder.size() < desiredSideRows) appendSideRow();
+            else if (pendingSidePage >= 0 && canMoveSideRows())
+                switchSidePage(pendingSidePage, pendingSideDirection);
             requestCompaction();
             return;
         }
@@ -8863,6 +9903,8 @@ public final class MiStepHost {
             backing.setLayoutParams(params);
         }
         positionFrameViews();
+        hidePageClosePopup();
+        updateSidePageIndicator();
         applyWallpaperBackdrops();
         root.requestLayout();
         root.invalidate();
@@ -8901,6 +9943,7 @@ public final class MiStepHost {
         fold.accept(swapPreview != null ? 1 : 0);
         fold.accept(cellMovePreview != null ? 1 : 0);
         fold.accept(liveSwapInputBlocked ? 1 : 0);
+        fold.accept(pagePopupOpen ? 1 : 0);
         fold.accept(System.identityHashCode(layout));
         fold.accept(((long) screenW << 32) | (screenH & 0xffffffffL));
         fold.accept(System.identityHashCode(root));
@@ -9008,6 +10051,17 @@ public final class MiStepHost {
                     Region touchable = (Region) XposedHelpers.getObjectField(info, "touchableRegion");
                     touchable.setEmpty();
                     if (keyguardLocked || !screenOn) {
+                        logTouchRegion(touchable);
+                        return null;
+                    }
+                    if (pagePopupOpen) {
+                        // v1.0.43: popup panel extends over the main
+                        // window, outside the normal host region (top
+                        // panel / side column / pill), so its +/row taps
+                        // passed through to the main task. Cover the
+                        // display while open; region shrinks back on
+                        // close via refreshHostTouchRegion(true).
+                        touchable.set(0, 0, screenW, screenH);
                         logTouchRegion(touchable);
                         return null;
                     }
@@ -13815,7 +14869,15 @@ public final class MiStepHost {
             boolean topChanged = topActivity != null && slot.lastTopActivity != null
                     && !topActivity.equals(slot.lastTopActivity);
             boolean hadPreviousTop = slot.lastTopActivity != null;
-            if (topActivity != null) slot.lastTopActivity = topActivity;
+            // v1.0.52: an external Activity (call/bubble/fullscreen)
+            // arriving while the workspace is retained for lock must
+            // not swap/promote/resume behind the keyguard -- that left
+            // a visible-but-dead workspace after unlock. Hold it:
+            // keep the old topActivity so the arrival re-evaluates
+            // after unlock. Generic, no package is special-cased.
+            boolean lockHeld = retainedForLock || keyguardLocked || !screenOn;
+            if (topActivity != null && !(lockHeld && slotIndex > SLOT_MAIN))
+                slot.lastTopActivity = topActivity;
             boolean focused = false;
             try { focused = XposedHelpers.getBooleanField(info, "isFocused"); }
             catch (Throwable ignored) {}
@@ -13823,12 +14885,25 @@ public final class MiStepHost {
                     scene == ACTIVE, retainedOnExit && scene == SUSPENDED,
                     running, visible, focused, mode, topChanged, hadPreviousTop,
                     slot.promoting || slot.launching || slot.parked || slot.frozen
-                            || slot.carrier || promotion != null || transferBusy)
+                            || slot.carrier || promotion != null || transferBusy
+                            || lockHeld,
+                    slot.still)
                     : IncomingActivityPolicy.NONE;
+            if (lockHeld && topChanged && focused && slotIndex > SLOT_MAIN)
+                log("lock diag incoming-held slot=" + slotIndex
+                        + " pkg=" + slot.pkg + " task=" + taskId
+                        + " mode=" + mode + " still=" + slot.still);
             if (incoming == IncomingActivityPolicy.PROMOTE_TO_MAIN) {
                 log("incoming external activity promotes slot=" + slotIndex
                         + " task=" + taskId + " top=" + topActivity + " still=" + slot.still);
-                swapWithMain(slotIndex);
+                // Non-current page cells carry physical indices beyond
+                // SLOT_COUNT; map their page in first, like a tap.
+                if (slotIndex != SLOT_TOP && !prepareSideRowTap(slot)) {
+                    log("incoming external activity page map refused slot=" + slotIndex);
+                } else {
+                    if (slot.still) resumeStill(slot, true);
+                    swapWithMain(slot.index);
+                }
             } else if (incoming == IncomingActivityPolicy.RELEASE_RETAINED) {
                 log("incoming external activity releases retained slot=" + slotIndex
                         + " task=" + taskId + " top=" + topActivity);
@@ -13843,14 +14918,15 @@ public final class MiStepHost {
             }
             if (running && !visible && !slot.still) scheduleSideVisibilityRepair(slot);
             if (running && mode == 1 && slot.still && scene == ACTIVE
-                    && !slot.parked && !slot.promoting) {
+                    && !slot.parked && !slot.promoting && !lockHeld) {
                 // External launch unhid the task itself; still is over.
                 // Parked/promoting mode-1 is our own exit parking (task
                 // kept hidden) and must never resume or play.
                 resumeStill(slot, true);
             }
             if (running && mode == 1 && slotIndex > SLOT_MAIN
-                    && !slot.promoting && !slot.launching && !slot.parked) {
+                    && !slot.promoting && !slot.launching && !slot.parked
+                    && !lockHeld) {
                 if (slot.modeAdmissionPending) {
                     if (SystemClock.uptimeMillis() >= slot.modeGuardUntil)
                         repairSideWindowMode(slot, taskId);
@@ -14356,9 +15432,13 @@ public final class MiStepHost {
 
     /** Only side tasks are hosted; the system handles main-screen scaling. */
     private float scaleFor(Slot slot) {
-        if (slot.sideRow >= 0 && slot.rect != null)
-            return Math.min((slot.rect[2] - slot.rect[0]) / (float) screenW,
-                    (slot.rect[3] - slot.rect[1]) / (float) screenH);
+        // v1.0.48: side rows always use the full seated cell scale.
+        // Deriving it from slot.rect made the leash scale follow the
+        // mid-slide squeezed width (double squeeze with the view
+        // scaleX, uniform shrink anchored top-left), and a reapply
+        // landing mid-squeeze left the task stuck narrow at settle.
+        if (slot.sideRow >= 0 && layout != null)
+            return layout.sideTaskScale(slot.sideRow);
         return slot.index == SLOT_TOP ? topGeometry().scale : layout.cellScale(slot.index - 1);
     }
 
@@ -14423,6 +15503,11 @@ public final class MiStepHost {
             slot.scaleSurface = null;
             slot.scaleTaskId = Integer.MIN_VALUE;
             slot.scaleApplied = -1f;
+        } else {
+            // Keep the dedupe/self-heal bookkeeping honest: reapply
+            // used to leave scaleApplied at the previous value.
+            slot.scaleApplied = scaleFor(slot);
+            slot.scaleTaskId = slot.taskId;
         }
     }
 
@@ -14699,6 +15784,7 @@ public final class MiStepHost {
             "still audio suppressed state",
             "carrier reassert failed",
             "updateTouchRegion slot=",
+            "lock diag incoming-held",
     };
     private static final java.util.concurrent.ConcurrentHashMap<String, long[]>
             PERIODIC_LOG_STATE = new java.util.concurrent.ConcurrentHashMap<>();

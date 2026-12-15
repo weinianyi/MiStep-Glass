@@ -86,9 +86,10 @@ final class WallpaperCropDrawable extends Drawable {
     @Override // android.graphics.drawable.Drawable
     public void draw(Canvas canvas) {
         Rect bounds = getBounds();
-        if (bounds.isEmpty() || this.wallpaper == null || this.wallpaper.isRecycled()) {
+        if (bounds.isEmpty()) {
             return;
         }
+        boolean fallback = this.wallpaper == null || this.wallpaper.isRecycled();
         int saved = canvas.save();
         android.graphics.Path clip = null;
         if (cornerRadius > 0) {
@@ -109,10 +110,16 @@ final class WallpaperCropDrawable extends Drawable {
                 canvas.clipOutPath(holePath);
             } else canvas.clipOutRect(hole);
         }
-        this.source.set(Math.round((this.screenX * this.wallpaper.getWidth()) / this.screenWidth), Math.round((this.screenY * this.wallpaper.getHeight()) / this.screenHeight), Math.round(((this.screenX + bounds.width()) * this.wallpaper.getWidth()) / this.screenWidth), Math.round(((this.screenY + bounds.height()) * this.wallpaper.getHeight()) / this.screenHeight));
-        canvas.drawBitmap(this.wallpaper, this.source, new RectF(bounds), this.bitmapPaint);
-        if ((this.tint >>> 24) != 0) {
+        if (fallback) {
+            // Opaque tint fill (hole/corner clip already applied): the
+            // backdrop paints even before/without a wallpaper bitmap.
             canvas.drawRect(bounds, this.tintPaint);
+        } else {
+            this.source.set(Math.round((this.screenX * this.wallpaper.getWidth()) / this.screenWidth), Math.round((this.screenY * this.wallpaper.getHeight()) / this.screenHeight), Math.round(((this.screenX + bounds.width()) * this.wallpaper.getWidth()) / this.screenWidth), Math.round(((this.screenY + bounds.height()) * this.wallpaper.getHeight()) / this.screenHeight));
+            canvas.drawBitmap(this.wallpaper, this.source, new RectF(bounds), this.bitmapPaint);
+            if ((this.tint >>> 24) != 0) {
+                canvas.drawRect(bounds, this.tintPaint);
+            }
         }
         canvas.restoreToCount(saved);
         if (cornerRadius > 0 && strokePaint.getStrokeWidth() > 0) {

@@ -11,9 +11,103 @@ public final class TabletSixWindowTest {
 
     private static void scrollingGeometry(MiStepLayout layout) {
         int count = layout.cellCount;
-        int axis = layout.tabletLandscape ? 0 : 1;
-        int start = layout.tabletLandscape ? layout.sideViewportLeft : layout.sideViewportTop;
-        int end = layout.tabletLandscape ? layout.sideViewportRight : layout.sideViewportBottom;
+        if (!layout.tabletLandscape) {
+            // v1.0.40 phone paging: pages slide horizontally, one page
+            // is cellCount rows; settled page seats rows at cell bounds.
+            for (int i = 0; i < count; i++) {
+                check(Arrays.equals(layout.sideScrollBounds(i, 0), layout.cellBounds(i)),
+                        "page 1 seats each task at swap position");
+                check(Arrays.equals(layout.sideScrollBounds(i + count, count),
+                        layout.cellBounds(i)), "page 2 seats each task at swap position");
+                check(Arrays.equals(layout.sideScrollBounds(i + 2 * count, 2 * count),
+                        layout.cellBounds(i)), "page 3 seats each task at swap position");
+            }
+            float half = count / 2f;
+            int[] leaving = layout.sideScrollBounds(0, half);
+            int[] entering = layout.sideScrollBounds(count, half);
+            check(leaving[0] < layout.sideViewportLeft
+                            && leaving[2] > layout.sideViewportLeft,
+                    "leaving page moves partially past the leading edge");
+            check(entering[0] < layout.sideViewportRight
+                            && entering[2] > layout.sideViewportRight,
+                    "entering page crosses the trailing edge");
+            // v1.0.46 push-and-squeeze: at half progress both pages are
+            // squeezed narrower than a cell and share the column (the
+            // entering page pushes the leaving page), not translated
+            // at full width.
+            check(leaving[2] - leaving[0] < layout.cellWidth
+                            && entering[2] - entering[0] < layout.cellWidth,
+                    "both pages squeeze mid-slide");
+            check(Math.abs(entering[0] - leaving[2]) <= 2,
+                    "entering page pushes leaving page, edges meet");
+            check(leaving[0] < layout.cellX, "leaving page squeezed past leading edge");
+            int[] quarter = layout.sideScrollBounds(0, count / 4f);
+            int[] quarterIn = layout.sideScrollBounds(count, count / 4f);
+            check(quarter[2] - quarter[0] > leaving[2] - leaving[0]
+                            && quarterIn[2] - quarterIn[0] < entering[2] - entering[0],
+                    "squeeze follows progress monotonically");
+            int[] before = layout.sideScrollBounds(count, count - .0001f);
+            int[] after = layout.sideScrollBounds(count, count);
+            check(Math.abs(before[0] - after[0]) <= 1, "page snap is continuous");
+            // v1.0.47 occupied-window row pinning: across the whole
+            // finger-follow sweep (including fractional offsets crossing
+            // integers, both directions and wrap offsets) every row
+            // stays in its own cell row, order never rotates.
+            for (int row = 0; row < count * 3; row++) {
+                int[] cell = layout.cellBounds(row % count);
+                for (float off = -count; off <= count * 3f; off += .25f) {
+                    int[] b = layout.sideScrollBounds(row, off);
+                    check(b[1] == cell[1] && b[3] == cell[3],
+                            "row " + row + " pinned at offset " + off);
+                }
+                // Continuity across integer crossings: no row jump.
+                for (int k = -1; k <= 3; k++) {
+                    int[] a = layout.sideScrollBounds(row, k - .0001f);
+                    int[] c = layout.sideScrollBounds(row, k + .0001f);
+                    check(a[1] == c[1] && a[3] == c[3],
+                            "row " + row + " continuous across offset " + k);
+                }
+            }
+            // v1.0.48 occupied-window scale: the task leash scale is
+            // the full seated cell at every offset, both layouts.
+            // Deriving it from the squeezed bounds width shrank the
+            // task uniformly mid-slide and stranded it narrow at
+            // settle (right-layout screenshots: half-size strip
+            // anchored at the cell's top-left).
+            for (int row = 0; row < count * 3; row++) {
+                float want = layout.cellScale(row % count);
+                check(layout.sideTaskScale(row) == want,
+                        "row " + row + " task scale is the full cell scale");
+                for (float off = -count; off <= count * 3f; off += .25f) {
+                    int[] b = layout.sideScrollBounds(row, off);
+                    check(layout.sideTaskScale(row) == want,
+                            "row " + row + " task scale invariant at offset " + off);
+                    // Squeezed bounds must never feed the leash scale:
+                    // content height at want scale fills the cell.
+                    check(Math.abs(layout.height * want
+                                    - (layout.cellBounds(row % count)[3]
+                                            - layout.cellBounds(row % count)[1])) <= 1.5f,
+                            "row " + row + " task height fills its cell");
+                    if (b[2] - b[0] < layout.cellWidth)
+                        check(want > (b[2] - b[0]) / (float) layout.width,
+                                "row " + row + " squeezed bounds do not shrink task");
+                }
+            }
+            // Mirrored layouts: side column sits opposite the main
+            // window and squeezed pages still meet edge to edge.
+            int[] cell0 = layout.cellBounds(0);
+            if (layout.mainOnRight)
+                check(cell0[2] <= layout.mainX, "side column left of main");
+            else
+                check(cell0[0] >= layout.mainX + layout.mainWidth,
+                        "side column right of main");
+            check(Math.abs(entering[0] - leaving[2]) <= 2,
+                    "squeezed pages meet in mirrored layout");
+            return;
+        }
+        int axis = 0;
+        int start = layout.sideViewportLeft;
+        int end = layout.sideViewportRight;
         check(Math.abs(layout.sideScrollPitch() * count - (end - start + layout.cellGapY)) < .01f,
                 "scrolling pitch covers each group and one gutter");
         for (int i = 0; i < count; i++) {

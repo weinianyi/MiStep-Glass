@@ -58,6 +58,11 @@ public final class MiStepLayout {
     public final int marginX;
     public final int marginTop;
     final int cellGapY;
+    final int dotsReserve;
+    /** Built side pages (host-owned); bounds wrap page deltas modulo this. */
+    int sidePageCount = 1;
+    /** Fitted cell inset inside its column (wedge aspect fix). */
+    final int cellFitInset;
     final int sideViewportLeft, sideViewportTop, sideViewportRight, sideViewportBottom;
     public final int[] cellHeight = new int[MAX_CELL_COUNT];
     private final int[] cellLeft = new int[MAX_CELL_COUNT];
@@ -138,25 +143,38 @@ public final class MiStepLayout {
         this.mainOffsetY = tabletLandscape ? mainY
                 : mainY + Math.max(0, (mainHeight - mainDispHeight) / 2);
 
-        // 格子宽 = 侧栏容器 − 一个间隔；格子列与主区之间也有一个间隔（官方几何）。
-        this.cellWidth = sideWidth - gap;
-        this.cellX = tabletLandscape
-                ? (mainOnRight ? 0 : mainWidth + gap)
-                : RenderGeometry.cellBounds(width, height, mainOnRight, 0)[0];
-
-        // 3 格以 gap 间隔堆叠、填满到底：余数分给前几格。
+        // v1.0.43 wedge: three cells exactly equal height (remainder goes
+        // to the dots strip, not the first cells) and cell width derived
+        // from that height at the exact screen aspect, centred in the
+        // column. Design-unit width/height scaled independently drifted
+        // 1-2px off aspect on real screens, letterboxing the scaled task
+        // inside the frame and exposing corner wedges.
         cellGapY = tabletLandscape ? gap : RenderGeometry.y(RenderGeometry.CELL_GAP, height);
-        int usable = mainHeight - cellGapY * (CELL_COUNT - 1);
+        int dotsBase = tabletLandscape ? 0
+                : RenderGeometry.y(RenderGeometry.CELL_DOTS_RESERVE, height);
+        int usable = mainHeight - dotsBase - cellGapY * (CELL_COUNT - 1);
         int base = usable / CELL_COUNT;
-        int extra = usable % CELL_COUNT;
+        dotsReserve = tabletLandscape ? 0 : dotsBase + (usable - base * CELL_COUNT);
+        if (tabletLandscape) {
+            this.cellWidth = sideWidth - gap;
+            this.cellFitInset = 0;
+            this.cellX = mainOnRight ? 0 : mainWidth + gap;
+        } else {
+            int columnWidth = RenderGeometry.x(RenderGeometry.CELL_WIDTH, width);
+            this.cellWidth = Math.max(1, Math.min(columnWidth,
+                    Math.round(base * width / (float) height)));
+            this.cellFitInset = (columnWidth - cellWidth) / 2;
+            int columnLeft = mainOnRight ? marginX
+                    : width - marginX - columnWidth;
+            this.cellX = columnLeft + cellFitInset;
+        }
         int y = topStrip;
         for (int i = 0; i < CELL_COUNT; i++) {
-            int h = base + (i < extra ? 1 : 0);
-            cellHeight[i] = h;
+            cellHeight[i] = base;
             cellY[i] = y;
             cellLeft[i] = cellX;
             cellWidths[i] = cellWidth;
-            y += h + cellGapY;
+            y += base + cellGapY;
         }
         if (tabletLandscape) {
             int available = width - gap * (cellCount - 1);
@@ -172,7 +190,8 @@ public final class MiStepLayout {
         sideViewportLeft = tabletLandscape ? 0 : cellX;
         sideViewportTop = tabletLandscape ? toolHeight + gap : topStrip;
         sideViewportRight = tabletLandscape ? width : cellX + cellWidth;
-        sideViewportBottom = tabletLandscape ? topStrip - gap : height - bottomReserve;
+        sideViewportBottom = tabletLandscape ? topStrip - gap
+                : height - bottomReserve - dotsReserve;
         // sideWidth is the cell column plus its gap to the main window; keep
         // the invariant mainWidth + sideWidth + margins == width on phones.
     }
@@ -211,6 +230,20 @@ public final class MiStepLayout {
         return Math.min(cellWidths[i] / (float) width, cellHeight[i] / (float) height);
     }
 
+    /**
+     * Task-leash scale for a side row: always the full seated cell,
+     * never the mid-slide squeezed bounds. v1.0.46 derived it from
+     * the squeezed rect width, so any scale reapply during the
+     * finger-follow squeeze shrank the task uniformly (narrow strip
+     * anchored top-left, height shrunk too) and nothing restored it
+     * at settle -- windows stayed stuck half-squeezed. The squeeze
+     * itself is the view scaleX transform; the leash scale must not
+     * also follow the rect.
+     */
+    float sideTaskScale(int row) {
+        return cellScale(Math.floorMod(row, cellCount));
+    }
+
     /** 第 i 个格子的矩形，顺序即 [左, 上, 右, 下]。 */
     public int[] cellBounds(int i) {
         if (i < 0 || i >= cellCount) {
@@ -225,7 +258,7 @@ public final class MiStepLayout {
     }
 
     private int sideScrollStride() {
-        return (tabletLandscape ? width : mainHeight) + cellGapY;
+        return (tabletLandscape ? width : mainHeight - dotsReserve) + cellGapY;
     }
 
     float sideScrollPitch() {
@@ -236,22 +269,58 @@ public final class MiStepLayout {
         int first = (int) Math.floor(offset);
         int relative = row - first;
         int[] bounds = cellBounds(Math.floorMod(relative, cellCount));
-        int shift = Math.floorDiv(relative, cellCount) * sideScrollStride()
-                - Math.round((offset - first) * sideScrollPitch());
-        int axis = tabletLandscape ? 0 : 1;
-        bounds[axis] += shift;
-        bounds[axis + 2] += shift;
+        if (tabletLandscape) {
+            int shift = Math.floorDiv(relative, cellCount) * sideScrollStride()
+                    - Math.round((offset - first) * sideScrollPitch());
+            bounds[0] += shift;
+            bounds[2] += shift;
+            return bounds;
+        }
+        // v1.0.47: a row is pinned to its own cell row for the whole
+        // slide. Deriving Y from (row - floor(offset)) rotated every
+        // occupied window to another row each time the fractional
+        // offset crossed an integer (visible as windows jumping
+        // between rows during the finger-follow squeeze).
+        int[] pinned = cellBounds(Math.floorMod(row, cellCount));
+        bounds[1] = pinned[1];
+        bounds[3] = pinned[3];
+        // v1.0.40 paging: whole pages slide horizontally with the
+        // two-finger swipe; offset is in rows, one page = cellCount rows.
+        // Content follows the finger: next page enters from the right on
+        // a left swipe, previous page from the left on a right swipe.
+        // v1.0.42 wrap paging: nearest copy of each page, so last->first
+        // keeps sliding left (first page enters from the right).
+        float pageDelta = SidePagePolicy.pageDelta(row, offset, cellCount,
+                sidePageCount);
+        if (Math.abs(pageDelta) >= 1f) {
+            int shift = Math.round(pageDelta * (cellWidth + gap));
+            bounds[0] += shift;
+            bounds[2] += shift;
+            return bounds;
+        }
+        // v1.0.46 push-and-squeeze, same feel as the top roll: the
+        // incoming page pushes in while both pages squeeze (cos/sin
+        // quarter-turn projection), never a whole-page translation
+        // or crossfade. pageDelta 0 = seated full width, +1 = next
+        // page waiting at the trailing edge, -1 = previous page gone.
+        double angle = pageDelta * Math.PI / 2;
+        float scale = (float) Math.cos(angle);
+        float x = 0.5f * (1f - scale + (float) Math.sin(angle));
+        bounds[0] = cellX + Math.round(x * cellWidth);
+        bounds[2] = bounds[0] + Math.max(1, Math.round(scale * cellWidth));
         return bounds;
     }
 
     public int[] interactiveBounds() {
-        return new int[]{cellX, topStrip, cellX + cellWidth, height - bottomReserve};
+        return new int[]{cellX, topStrip, cellX + cellWidth,
+                height - bottomReserve - dotsReserve};
     }
 
     public int[] mainGapBounds() {
         if (!tabletLandscape) {
             int left = mainOnRight ? cellX + cellWidth : mainX + mainWidth;
-            return new int[]{left, topStrip, left + gap, height - bottomReserve};
+            return new int[]{left, topStrip, left + gap,
+                    height - bottomReserve - dotsReserve};
         }
         int left = mainOnRight ? cellWidth : mainWidth;
         return new int[]{left, topStrip, left + gap, height - bottomReserve};
@@ -269,10 +338,14 @@ public final class MiStepLayout {
                                 : mainX == 0 && cellX + cellWidth == width);
         int[] last = cellBounds(CELL_COUNT - 1);
         // Render margins: content is inset on every side, never flush.
+        // 1px tolerance: design-unit scaling rounds each term separately.
         boolean sideFits = mainOnRight
-                ? cellX == marginX && mainX + mainWidth == width - marginX
-                : cellX + cellWidth == width - marginX && mainX == marginX;
-        return sideFits && last[3] == height - bottomReserve
+                ? Math.abs(cellX - cellFitInset - marginX) <= 1
+                        && mainX + mainWidth == width - marginX
+                : Math.abs(cellX + cellWidth + cellFitInset
+                        - (width - marginX)) <= 1
+                        && mainX == marginX;
+        return sideFits && last[3] == height - bottomReserve - dotsReserve
                 && mainY + mainHeight == height - bottomReserve
                 && mainY == topStrip;
     }

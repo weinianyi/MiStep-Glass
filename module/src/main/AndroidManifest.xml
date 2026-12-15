@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1000325" android:versionName="1.0.39">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.jiusis.mistep" android:versionCode="1000340" android:versionName="1.0.40">
   <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
   <uses-permission android:name="android.permission.INTERNET" />
   <!-- Only an app signed with the same key can hold this, so the

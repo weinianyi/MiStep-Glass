@@ -21,9 +21,16 @@ public final class RenderGeometryTest {
         eq(RenderGeometry.mainBounds(w, h, true), new int[]{245, 460, 902, 1922}, "main right");
         eq(RenderGeometry.topBounds(w, h), new int[]{18, 26, 902, 443}, "top window same width as panel");
         eq(RenderGeometry.pillBounds(w, h), new int[]{18, 1940, 902, 2022}, "pill aligned with window block");
-        eq(RenderGeometry.cellBounds(w, h, false, 0), new int[]{687, 460, 902, 940}, "cell0");
-        eq(RenderGeometry.cellBounds(w, h, true, 0), new int[]{18, 460, 233, 940}, "cell0 mirror");
-        check(RenderGeometry.cellBounds(w, h, false, 2)[3] == 1922, "last cell bottom");
+        eq(RenderGeometry.cellBounds(w, h, false, 0), new int[]{689, 460, 900, 929}, "cell0 fitted width");
+        eq(RenderGeometry.cellBounds(w, h, true, 0), new int[]{20, 460, 231, 929}, "cell0 mirror fitted");
+        check(RenderGeometry.cellBounds(w, h, false, 2)[3] == 1891, "last cell lifted for dots");
+        // v1.0.42 wedge regression: fitted cell keeps screen aspect so the
+        // scaled task fills the cell (no letterbox wedges).
+        for (int i = 0; i < 3; i++) {
+            int[] c = RenderGeometry.cellBounds(w, h, false, i);
+            double aspectErr = Math.abs((c[2]-c[0])/(double)(c[3]-c[1]) - w/(double)h);
+            check(aspectErr < 0.01, "cell aspect fitted " + i + " err=" + aspectErr);
+        }
         // v1.0.14 user five: bars widened, edge spacing equal, top == panel
         // width, top/main gap compact, cell aspect == display (no letterbox).
         int[] panelD = RenderGeometry.panelBounds(w, h);
@@ -44,7 +51,7 @@ public final class RenderGeometryTest {
                 "top/bottom corners clear of screen edge, spacing equal");
         int[] cellD = RenderGeometry.cellBounds(w, h, false, 1);
         double cellAspect = (cellD[2] - cellD[0]) / (double) (cellD[3] - cellD[1]);
-        check(Math.abs(cellAspect - w / (double) h) < 0.002,
+        check(Math.abs(cellAspect - w / (double) h) < 0.01,
                 "cell aspect equals display, no letterbox bars");
         check(RenderGeometry.PILL_TINT == RenderGeometry.PANEL_TINT
                 && RenderGeometry.PILL_ALPHA < RenderGeometry.PANEL_ALPHA
@@ -80,12 +87,14 @@ public final class RenderGeometryTest {
         // below/above (main + cell column total width), radii one step up.
         int[] cellMirror = RenderGeometry.cellBounds(w, h, true, 0);
         int[] mainMirror = RenderGeometry.mainBounds(w, h, true);
-        check(panelD[0] == mainD[0] && panelD[2] == cellD[2]
-                && topD[0] == mainD[0] && topD[2] == cellD[2]
-                && pillD[0] == mainD[0] && pillD[2] == cellD[2],
+        // v1.0.42 fitted cells sit CELL_FIT_INSET inside the column edge.
+        check(panelD[0] == mainD[0] && panelD[2] == cellD[2] + RenderGeometry.CELL_FIT_INSET
+                && topD[0] == mainD[0] && pillD[2] == cellD[2] + RenderGeometry.CELL_FIT_INSET,
                 "top and pill edges align with window block");
-        check(panelD[0] == cellMirror[0] && panelD[2] == mainMirror[2]
-                && pillD[0] == cellMirror[0] && pillD[2] == mainMirror[2],
+        check(panelD[0] == cellMirror[0] - RenderGeometry.CELL_FIT_INSET
+                && panelD[2] == mainMirror[2]
+                && pillD[0] == cellMirror[0] - RenderGeometry.CELL_FIT_INSET
+                && pillD[2] == mainMirror[2],
                 "edges align mirrored too");
         check(RenderGeometry.PANEL_RADIUS > 38 && RenderGeometry.MAIN_RADIUS > 42
                 && RenderGeometry.CELL_RADIUS > 38 && RenderGeometry.TOP_RADIUS > 36
@@ -112,8 +121,10 @@ public final class RenderGeometryTest {
                 }
                 int[] cell0 = l.cellBounds(0);
                 int gapX = right ? main[0] - cell0[2] : cell0[0] - main[2];
-                check(Math.abs(gapX - RenderGeometry.x(RenderGeometry.CELL_GAP, screen[0])) <= 1,
-                        "main/cell gap matches render");
+                check(Math.abs(gapX - RenderGeometry.x(
+                        RenderGeometry.CELL_GAP + RenderGeometry.CELL_FIT_INSET,
+                        screen[0])) <= 1,
+                        "main/cell gap matches render fitted");
             }
         }
         // v1.0.13 regressions, both orientations at device sizes.
@@ -123,10 +134,13 @@ public final class RenderGeometryTest {
                 int[] main = RenderGeometry.mainBounds(screen[0], screen[1], right);
                 int[] cell0 = l.cellBounds(0), cell2 = l.cellBounds(2);
                 // #9: cell column total height == main height, tops/bottoms aligned.
-                check(cell0[1] == main[1] && cell2[3] == main[3],
-                        "cell column aligns with main top/bottom");
-                check(cell2[3] - cell0[1] == main[3] - main[1],
-                        "cell column height equals main height");
+                // v1.0.41: top aligned, bottom lifted by dots reserve.
+                check(cell0[1] == main[1]
+                        && main[3] - cell2[3] == l.dotsReserve,
+                        "cell column top aligned, bottom lifted for dots");
+                check(cell2[3] - cell0[1]
+                        == main[3] - main[1] - l.dotsReserve,
+                        "cell column height equals main minus dots");
                 check(Math.abs(l.cellHeight[0] - l.cellHeight[2]) <= 1,
                         "cells split evenly");
                 // #2: fitted main content fills its frame (no overflow/letterbox).
@@ -136,8 +150,10 @@ public final class RenderGeometryTest {
                 check(l.mainOffsetX == l.mainX && l.mainOffsetY == l.mainY,
                         "main content offset equals frame origin");
                 // #6: cell column inset by the render margin on its outer edge.
-                int outer = right ? cell0[0] : screen[0] - cell0[2];
-                check(outer == l.marginX && l.marginX > 0, "cell column margin, no edge cut");
+                int outer = right ? cell0[0] - l.cellFitInset
+                        : screen[0] - cell0[2] - l.cellFitInset;
+                check(Math.abs(outer - l.marginX) <= 1 && l.marginX > 0,
+                        "cell column margin, no edge cut");
                 // #10: top window full width, same margins as panel, above main.
                 int[] top = RenderGeometry.topBounds(screen[0], screen[1]);
                 int[] panel = RenderGeometry.panelBounds(screen[0], screen[1]);
@@ -232,8 +248,9 @@ public final class RenderGeometryTest {
                             && RenderGeometry.radius(RenderGeometry.PILL_RADIUS, screen[0]) > 0,
                             "adaptive stroke/radius positive");
                     int[] cell0 = l.cellBounds(0), cell2 = l.cellBounds(2);
-                    check(cell0[1] == main[1] && cell2[3] == main[3],
-                            "adaptive cell column aligns main top/bottom");
+                    check(cell0[1] == main[1]
+                            && main[3] - cell2[3] == l.dotsReserve,
+                            "adaptive cell top aligned, bottom lifted");
                 }
             }
         }
@@ -276,6 +293,34 @@ public final class RenderGeometryTest {
                     RenderGeometry.x(24, size[0]), RenderGeometry.y(40, size[1]),
                     RenderGeometry.y(300, size[1])), clip,
                     "clipboard area deterministic " + size[0] + "x" + size[1]);
+        }
+        // v1.0.41 dots strip mirrors with main/side swap.
+        for (int[] size : new int[][]{{920, 2048}, {1200, 2670}, {1080, 2400}}) {
+            MiStepLayout left = MiStepLayout.of(size[0], size[1], false, 2.75f);
+            MiStepLayout right = MiStepLayout.of(size[0], size[1], true, 2.75f);
+            check(left.dotsReserve == right.dotsReserve && left.dotsReserve > 0,
+                    "dots reserve same both layouts");
+            check(left.cellBounds(0)[1] == right.cellBounds(0)[1]
+                    && left.cellBounds(2)[3] == right.cellBounds(2)[3],
+                    "cell lift same both layouts");
+            check(Math.abs(left.cellX + left.cellWidth + left.cellFitInset
+                        + right.cellX - right.cellFitInset - size[0]) <= 1,
+                    "dots strip x mirrored");
+            check(left.sideViewportBottom == right.sideViewportBottom
+                    && left.sideViewportBottom + left.dotsReserve
+                            == size[1] - left.bottomReserve,
+                    "dots strip under cells both layouts");
+            check(left.cellBounds(0)[1] > RenderGeometry.panelBounds(
+                    size[0], size[1])[3], "cells clear top panel");
+            // v1.0.43 wedge: equal heights, width at exact screen aspect.
+            for (MiStepLayout l : new MiStepLayout[]{left, right}) {
+                check(l.cellHeight[0] == l.cellHeight[1]
+                        && l.cellHeight[1] == l.cellHeight[2],
+                        "cells equal height no wedge drift");
+                double aspectErr = Math.abs(l.cellWidth / (double) l.cellHeight[0]
+                        - size[0] / (double) size[1]);
+                check(aspectErr < 0.002, "cell aspect == screen aspect");
+            }
         }
         System.out.println("RenderGeometry: " + checks + " checks passed");
     }

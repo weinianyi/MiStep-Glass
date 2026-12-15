@@ -18,7 +18,18 @@ final class IncomingActivityPolicy {
                       boolean running, boolean visible, boolean focused,
                       int windowMode, boolean topActivityChanged,
                       boolean hadPreviousTop, boolean busy) {
-        if (!running || !visible || !focused || windowMode != 6
+        return decide(sceneActive, sceneSuspendedRetained, running, visible,
+                focused, windowMode, topActivityChanged, hadPreviousTop, busy, false);
+    }
+
+    static int decide(boolean sceneActive, boolean sceneSuspendedRetained,
+                      boolean running, boolean visible, boolean focused,
+                      int windowMode, boolean topActivityChanged,
+                      boolean hadPreviousTop, boolean busy, boolean still) {
+        // A still task is deliberately hidden, so visible=false is its
+        // normal state; focused + topActivity change is still the
+        // external-arrival signature and must promote (resuming still).
+        if (!running || (!visible && !still) || !focused || windowMode != 6
                 || !topActivityChanged || !hadPreviousTop || busy) return NONE;
         if (sceneActive) return PROMOTE_TO_MAIN;
         if (sceneSuspendedRetained) return RELEASE_RETAINED;
