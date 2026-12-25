@@ -862,3 +862,8 @@ grep -q 'testCustom' $SRC/java/com/jiusis/mistep/MediaLyricLookup.java || fail "
 grep -q '1000651 lyric config roundtrip' tests/java/com/jiusis/mistep/SelfCheckMain.java || fail "1000651 assertions missing"
 [ "$(grep -rc '★重要代码' $SRC/java/com/jiusis/mistep/*.java | awk -F: '{n+=$NF} END {print n}')" -eq 30 ] || fail "1000651 important-code total changed"
 echo "1000651 lyric-source-page gates OK"
+
+# 1000652 version bump only: 1.0.42 test, no logic change.
+grep -q 'android:versionCode="1000652" android:versionName="1.0.42"' $SRC/AndroidManifest.xml || fail "1000652 manifest version missing"
+[ "$(grep -rc '★重要代码' $SRC/java/com/jiusis/mistep/*.java | awk -F: '{n+=$NF} END {print n}')" -eq 30 ] || fail "1000652 important-code total changed"
+echo "1000652 version-bump gates OK"

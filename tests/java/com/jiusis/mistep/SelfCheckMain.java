@@ -79,7 +79,7 @@ public final class SelfCheckMain {
         // Build-injected constant must be the shipped versionCode;
         // tools/selfcheck.sh regenerates it from the manifest and
         // cross-checks the two, so drift fails before packaging.
-        eq("versionCode", 1000651, BuildInfo.VERSION_CODE);
+        eq("versionCode", 1000652, BuildInfo.VERSION_CODE);
         // 1000648 user: app-icon rail must not change -- rail
         // height fixed from base notch at every panel height,
         // only the widget area above grows/shrinks.
