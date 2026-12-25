@@ -1,0 +1,70 @@
+package com.jiusis.mistep;
+
+import android.content.Context;
+import android.view.View;
+import java.util.function.Consumer;
+
+/** Gesture clock for two live faces. This view never paints or captures an application. */
+final class MiStepTopRoll extends View {
+    private final TopRollMotion motion=new TopRollMotion();
+    private final Consumer<Boolean> settled;
+    private final Consumer<TopRollMotion.Frame> render;
+    private VsyncAnim.Handle animator;
+    private boolean dragging,target;
+
+    MiStepTopRoll(Context context,Consumer<Boolean> settled,Consumer<TopRollMotion.Frame> render) {
+        super(context);this.settled=settled;this.render=render;setVisibility(INVISIBLE);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+    }
+    boolean rolling() {return animator!=null || dragging;}
+    boolean showingTask() {return target;}
+    private void frame() {render.accept(TopRollMotion.frame(motion.phase,getHeight()));}
+    void renderFrame() {frame();}
+    private void stopAnimator() {
+        if(animator!=null) {VsyncAnim.Handle old=animator;animator=null;old.cancel();}
+    }
+    void reset(boolean task) {
+        stopAnimator();dragging=false;target=task;motion.reset(task);frame();
+    }
+    void show(boolean task) {
+        show(task, null);
+    }
+    void show(boolean task, Runnable onSettled) {
+        dragging=false;
+        int nearest=Math.round(motion.phase);
+        int destination=TopRollMotion.taskFace(nearest)==task?nearest:nearest+(task?1:-1);
+        animateTo(destination, onSettled);
+    }
+    void beginGesture() {
+        stopAnimator();dragging=true;motion.begin(getHeight());frame();
+    }
+    void moveGesture(float dy,long time) {
+        if(!dragging)return;
+        motion.move(dy,time);frame();
+    }
+    void finishGesture(boolean cancelled) {
+        if(!dragging)return;
+        dragging=false;animateTo(motion.destination(cancelled), null);
+    }
+    private void animateTo(int quarter, Runnable onSettled) {
+        stopAnimator();target=TopRollMotion.taskFace(quarter);
+        float remaining=Math.abs(motion.phase-quarter);
+        final float fromPhase=motion.phase;
+        VsyncAnim.Handle[] holder=new VsyncAnim.Handle[1];
+        holder[0]=VsyncAnim.start("top-roll",
+                Math.max(120,Math.round(LiveSwapGeometry.ANIM_MS*remaining)),
+                fraction -> (float) LiveSwapGeometry.slideEasing(fraction),
+                fraction->{motion.phase=fromPhase+(quarter-fromPhase)*fraction;frame();},
+                ()->{
+                    if(animator!=holder[0])return;
+                    animator=null;motion.reset(target);frame();
+                    if (onSettled != null) onSettled.run();
+                    else settled.accept(target);
+                }, null);
+        animator=holder[0];
+    }
+    @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+        super.onSizeChanged(w,h,oldW,oldH);frame();
+    }
+    @Override protected void onDetachedFromWindow() {reset(target);super.onDetachedFromWindow();}
+}

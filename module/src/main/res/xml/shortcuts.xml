@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="open_workspace_static"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_open_workspace_short"
+        android:shortcutLongLabel="@string/shortcut_open_workspace_long">
+        <intent
+            android:action="com.jiusis.mistep.OPEN_WORKSPACE"
+            android:targetPackage="com.jiusis.mistep"
+            android:targetClass="com.jiusis.mistep.OpenWorkspaceActivity">
+            <extra android:name="quick_open_source" android:value="static" />
+        </intent>
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="open_settings_static"
+        android:enabled="true"
+        android:icon="@drawable/ic_settings_mistep"
+        android:shortcutShortLabel="@string/shortcut_settings_short"
+        android:shortcutLongLabel="@string/shortcut_settings_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.jiusis.mistep"
+            android:targetClass="com.jiusis.mistep.SettingsActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>

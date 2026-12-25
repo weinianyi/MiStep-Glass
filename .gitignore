@@ -1,0 +1,27 @@
+# Signing secrets never enter version control or a source tarball.
+signing.env
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.env
+.env*
+keystore.properties
+local.properties
+# Build outputs
+build-linux/
+build/
+dist/
+artifacts/
+*.apk
+*.aab
+*.idsig
+*.dex
+# Logs / diagnostics / local
+*.log
+.local/
+.idea/
+.vscode/
+__pycache__/
